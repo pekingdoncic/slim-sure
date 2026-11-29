@@ -10,11 +10,11 @@ def monitor(args):
     while True:
         print(time.strftime("%Y-%m-%d %H:%M:%S"),report,flush=True)
         subprocess.run(["nvidia-smi","--query-gpu=index,uuid,name,memory.free,memory.used,utilization.gpu","--format=csv"])
-        for name in ("progress","live_status"):
+        for name in ("progress","live_status","gpu_memory"):
             path = report/(name+".json")
             if path.exists():
                 data = read(path)
-                print(name,json.dumps(data if name=="live_status" else {k:data.get(k) for k in ("stage","status","updated")},ensure_ascii=False))
+                print(name,json.dumps(data if name!="progress" else {k:data.get(k) for k in ("stage","status","updated")},ensure_ascii=False))
         log = report/"pipeline.log"
         if log.exists():
             with log.open("rb") as f:

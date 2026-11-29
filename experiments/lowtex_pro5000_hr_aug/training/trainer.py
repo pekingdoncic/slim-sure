@@ -1,4 +1,6 @@
+import json
 import math
+import os
 import time
 from pathlib import Path
 import numpy as np
@@ -46,7 +48,8 @@ def train_stage(args,cfg,job,guard,probe=False):
     report = Path(job["report"])
     calib = report/"calibration"
     stage_start,total,end = job["start"],job["total"],job["end"]
-    micro = job["micro"]
+    micro = job["micro"] if probe else int(os.environ.get("SLIM_ACTIVE_MICRO", job["micro"]))
+    recovering = not probe and int(os.environ.get("SLIM_MEMORY_ATTEMPT", "0")) > 0
     effective = cfg["effective_batch_size"]
     if effective%micro:
         raise ValueError("effective batch is not divisible by the microbatch")
@@ -57,7 +60,7 @@ def train_stage(args,cfg,job,guard,probe=False):
         if key in job:
             cfg[key]=job[key]
     model = CCSMatcher(cfg,args.weights).cuda()
-    model.checkpointing = job["checkpointing"]
+    model.checkpointing = job["checkpointing"] if probe else os.environ.get("SLIM_ACTIVE_CHECKPOINTING", job["checkpointing"])
     opt,sched = optimizer(model,total)
     scaler = torch.amp.GradScaler("cuda",enabled=precision=="float16")
     amp = getattr(torch,precision)
@@ -101,6 +104,18 @@ def train_stage(args,cfg,job,guard,probe=False):
             del saved
         elif stage_start:
             raise FileNotFoundError("previous fixed-step stage checkpoint")
+    history = directory/"training.jsonl"
+    if not probe and history.exists():
+        # A killed worker can have logged updates beyond its last durable optimizer state.
+        with history.open() as fp:
+            replayed = [line for line in fp if json.loads(line)["step"] > step]
+        if replayed:
+            with (directory/"replayed_updates.jsonl").open("a") as archive:
+                archive.writelines(replayed)
+            with atomic_path(history) as target, target.open("w") as out, history.open() as fp:
+                for line in fp:
+                    if json.loads(line)["step"] <= step:
+                        out.write(line)
     warm = freeze_phase(model,step,total)
     def checkpoint_now():
         if probe:
@@ -109,7 +124,7 @@ def train_stage(args,cfg,job,guard,probe=False):
                      scaler=scaler.state_dict(),step=step,cursor=cursor,seen=np.packbits(seen),invalid=invalid,
                      backbone_steps=backbone_steps,warm=warm,best=best,best_step=best_step,quick_best=quick_best,quick_step=quick_step,recent_dev=recent_dev,
                      side=side,rng=rng_state(),precision=precision,identity=identity,config=cfg,
-                     config_hash=configured_hash,job=job,coverage=coverage()))
+                     config_hash=configured_hash,job=job,active_micro=micro,active_checkpointing=model.checkpointing,coverage=coverage()))
     def coverage():
         rows = min(pool["legal_rows"],cursor)
         return dict(legal_rows=pool["legal_rows"],unique_legal_pairs=pool["unique_unordered"],
@@ -176,9 +191,7 @@ def train_stage(args,cfg,job,guard,probe=False):
                 del batch,loss
                 guard.check()
         except MemoryPressure:
-            opt.zero_grad(set_to_none=True)
-            restore_rng(before_rng)
-            checkpoint_now()
+            # Forward may already have mutated module buffers. Resume the last atomic checkpoint.
             raise
         scaler.unscale_(opt)
         grad = torch.nn.utils.clip_grad_norm_(model.parameters(),cfg["gradient_clip_norm"],error_if_nonfinite=False)
@@ -211,7 +224,7 @@ def train_stage(args,cfg,job,guard,probe=False):
         live = dict(model=cfg["model"],resolution=side,step=step,max_steps=end,percent=100*(step-stage_start)/(end-stage_start),
                     updated=now(),loss=loss_sum,grad_norm=float(grad),lr=[g["lr"] for g in opt.param_groups],
                     warm=warm,backbone_steps=backbone_steps,injection_probability=inject,precision=precision,
-                    shapes=actual_shapes,micro_batch=micro,accumulation=effective//micro,seconds_per_step=duration,pairs_per_s=effective/duration,
+                    shapes=actual_shapes,micro_batch=micro,checkpointing=model.checkpointing,accumulation=effective//micro,seconds_per_step=duration,pairs_per_s=effective/duration,
                     eta_seconds=(end-step)*np.mean(times[-50:]),metrics=update_summary(rows),memory=memory,
                     development=recent_dev,coverage=coverage(),finite=True)
         print(f"[{cfg['model']} | R{side}] {step}/{end} {live['percent']:.1f}% loss={loss_sum:.5f} "
@@ -223,7 +236,7 @@ def train_stage(args,cfg,job,guard,probe=False):
             quick_due = step%cfg["validation_interval"]==0 and step<end
             if quick_due:
                 validate(f"quick_{step}",True)
-            if quick_due or step%cfg["checkpoint_interval"]==0 or step==end:
+            if recovering or quick_due or step%cfg["checkpoint_interval"]==0 or step==end:
                 checkpoint_now()
         try:
             guard.check()
@@ -265,7 +278,8 @@ def train_stage(args,cfg,job,guard,probe=False):
         if probe_development["megadepth"]["status"]!="PASS":
             raise RuntimeError("probe requires a successful real MegaDepth validation switch")
     development_status={k:v["status"] for k,v in (probe_development if probe else selected_dev).items()}
-    result = dict(status="PASS",model=cfg["model"],side=side,step=step,precision=precision,coverage=coverage(),
+    result = dict(status="PASS",model=cfg["model"],side=side,step=step,precision=precision,active_micro=micro,
+                  active_checkpointing=model.checkpointing,coverage=coverage(),
                   development_status=development_status,
                   backbone_steps=backbone_steps,best=best,best_step=best_step,config=cfg,job=job,memory=guard.snapshot(),
                   seconds_per_step=float(np.mean(times[-2:])) if times else None,

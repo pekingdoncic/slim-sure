@@ -25,4 +25,10 @@ mkdir -p -- "$here/outputs/shared/cache/pytest"
 test_tmp="$(mktemp -d "$here/outputs/shared/cache/pytest/session-XXXXXXXX")"
 test_opts=("$here/tests" -o "cache_dir=$here/outputs/shared/cache/pytest")
 CUDA_VISIBLE_DEVICES="" "$py" -m pytest "${test_opts[@]}" --basetemp "$test_tmp/cpu" -m "not gpu"
-"$py" -m pytest "${test_opts[@]}" --basetemp "$test_tmp/gpu" -m gpu
+while true; do
+    rc=0
+    "$py" -m pytest -p experiments.lowtex_pro5000_hr_aug.training.pytest_gpu_memory         "${test_opts[@]}" --basetemp "$test_tmp/gpu" -m gpu || rc=$?
+    if ((rc != 75)); then exit "$rc"; fi
+    echo "GPU tests waiting for available memory or fresh telemetry. Retrying in 30 seconds."
+    sleep 30
+done

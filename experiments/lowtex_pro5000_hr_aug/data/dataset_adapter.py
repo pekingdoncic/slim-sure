@@ -31,7 +31,7 @@ def gray(path):
 def index_path(base, name, formal=False):
     prefix = "scene_info_val_1500" if formal else "scene_info_0.1_0.7"
     for suffix in ("_no_sfm",""):
-        p = base/"index"/(prefix+suffix)/(Path(name).stem+".npz")
+        p = base/"index"/(prefix+suffix)/(Path(name).name.removesuffix(".npz")+".npz")
         if p.exists():
             return p
     raise FileNotFoundError(base/"index"/prefix/name)

@@ -58,8 +58,11 @@ def test_zero_residual_real_p3_p4():
     p4.ccfi.load_state_dict(p3.ccfi.state_dict())
     with torch.no_grad(),torch.autocast("cuda",dtype=torch.float16):
         a,b=p3(synthetic()),p4(synthetic())
-    for k in ("keys","base_scores","updated_scores","logp","i_idx_c","j_idx_c","fine_coord_0","fine_coord_1"):
+    torch.testing.assert_close(b["updated_scores"], b["base_scores"], rtol=0, atol=0)
+    for k in ("keys","base_scores","updated_scores","i_idx_c","j_idx_c","fine_coord_0","fine_coord_1"):
         torch.testing.assert_close(a[k],b[k],rtol=0,atol=0)
+    # Identical inputs can differ by a few FP32 ulps in the CUDA scatter sum.
+    torch.testing.assert_close(a["logp"], b["logp"], rtol=2e-6, atol=1e-5)
 
 
 def test_multiupdate_graph_backbone_checkpoint_bn_and_resume(tmp_path):
@@ -79,9 +82,12 @@ def test_multiupdate_graph_backbone_checkpoint_bn_and_resume(tmp_path):
         model.checkpointing=ck
         opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda",dtype=torch.float16):
-            loss,_=model.training_loss(synthetic(),1.)
-        assert torch.isfinite(loss)
+            loss,stats=model.training_loss(synthetic(),1.)
+        assert torch.isfinite(loss), (step, ck, stats)
         loss.backward()
+        for name, parameter in model.named_parameters():
+            if parameter.grad is not None:
+                assert parameter.grad.isfinite().all(), (step, ck, name)
         observed=(model.graph.out,model.ccfi) if warm else (model.graph.embed,model.graph.out,model.ccfi,model.core.feature_backbone)
         for module in observed:
             assert any(p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum()>0 for p in module.parameters())
@@ -118,7 +124,18 @@ def test_checkpointed_backbone_gradient_matches_native_execution():
             a,b,*_=model.features(d)
             objective=a.float().square().mean()+b.float().square().mean()
         return torch.autograd.grad(objective,par)[0]
-    reference=gradient("off")
-    assert reference.norm()>0
-    for mode in ("selective","full"):
-        torch.testing.assert_close(gradient(mode),reference,rtol=.02,atol=5e-4)
+    rng = torch.cuda.get_rng_state()
+    reference = gradient("off")
+    norm = reference.norm()
+    assert torch.isfinite(norm) and norm > 0
+    torch.cuda.set_rng_state(rng)
+    repeat = gradient("off")
+    noise = float((repeat - reference).norm() / norm)
+    assert noise < 0.002, f"unstable native gradient: relative L2 difference {noise}"
+    limit = min(0.002, max(0.001, 3 * noise))
+    for mode in ("selective", "full"):
+        torch.cuda.set_rng_state(rng)
+        actual = gradient(mode)
+        relative_error = float((actual - reference).norm() / norm)
+        assert relative_error <= limit, (mode, relative_error, limit, noise)
+        torch.testing.assert_close(actual, reference, rtol=.02, atol=0.002 * float(reference.abs().max()))

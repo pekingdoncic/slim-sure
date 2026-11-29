@@ -7,25 +7,47 @@ import torch
 GIB = 1024**3
 
 
-def smi(query,fields):
-    result = subprocess.run(["nvidia-smi","--query-"+query+"="+fields,"--format=csv,noheader,nounits"],
-                            text=True,capture_output=True,check=True,timeout=12)
-    return [[s.strip() for s in line.split(",")] for line in result.stdout.splitlines() if line.strip()]
-
-
 class MemoryPressure(RuntimeError):
     pass
 
 
+class TelemetryUnavailable(MemoryPressure):
+    """A temporary failure to obtain a fresh GPU memory measurement."""
+
+
+def smi(query,fields):
+    try:
+        result = subprocess.run(["nvidia-smi","--query-"+query+"="+fields,"--format=csv,noheader,nounits"],
+                                text=True,capture_output=True,check=True,timeout=12)
+    except subprocess.TimeoutExpired as exc:
+        raise TelemetryUnavailable("GPU telemetry query timed out") from exc
+    return [[s.strip() for s in line.split(",")] for line in result.stdout.splitlines() if line.strip()]
+
+
+def is_memory_failure(exc):
+    if isinstance(exc, (MemoryPressure, torch.cuda.OutOfMemoryError)):
+        return True
+    message = str(exc).lower()
+    return any(token in message for token in ("cuda out of memory", "cuda error: out of memory",
+               "cudaerrormemoryallocation", "cublas_status_alloc_failed", "cudnn_status_alloc_failed"))
+
+
+def available_budget(requested, free, own):
+    return min(requested, free + own - 4.0)
+
+
 class Guard:
     """Allocator cap with independent driver polling, device free space and process accounting."""
-    def __init__(self,requested):
+    def __init__(self,requested,telemetry_path=None):
         if not 0<requested<=30 or not torch.cuda.is_available():
             raise RuntimeError("CUDA and a positive requested cap of at most 30 GiB are required")
         if torch.cuda.device_count()!=1:
             raise ValueError("select exactly one visible GPU with --gpu")
         free,total = torch.cuda.mem_get_info(0)
-        self.cap = min(requested,free/GIB-4.)
+        self.requested = requested
+        self.telemetry_path = telemetry_path
+        self.last_write = 0.0
+        self.cap = available_budget(requested, free/GIB, 0.)
         self.target = self.cap-2.
         if self.target<=0:
             raise MemoryPressure(f"insufficient free memory ({free/GIB:.2f} GiB)")
@@ -41,6 +63,7 @@ class Guard:
         self.uuid,self.name = rows[0][1:3]
         self.total,self.initial_free = total/GIB,free/GIB
         self.last,self.error = {},None
+        self.last_sample_at = time.monotonic()
         self.peak_process,self.util_sum,self.samples = None,0.,0
         self.mutex = threading.Lock()
         self.stop = threading.Event()
@@ -54,6 +77,7 @@ class Guard:
         own = [float(r[2])/1024 for r in processes if r[0]==self.uuid and r[1]==str(os.getpid())]
         process = max(own,default=None)
         with self.mutex:
+            self.last_sample_at = time.monotonic()
             self.last = dict(uuid=self.uuid,name=self.name,total_gib=self.total,initial_free_gib=self.initial_free,
                              cap_gib=self.cap,target_gib=self.target,free_gib=float(row[1])/1024,
                              utilization=float(row[2]),process_gib=process,pid=os.getpid())
@@ -61,11 +85,18 @@ class Guard:
                 self.peak_process = max(self.peak_process or 0.,process)
             self.util_sum += self.last["utilization"]
             self.samples += 1
+            record = dict(self.last)
+        if self.telemetry_path and time.monotonic() - self.last_write >= 5:
+            from ..utils.run_io import write, now
+            write(self.telemetry_path, dict(record, status="ACTIVE", time=now()))
+            self.last_write = time.monotonic()
 
     def watch(self):
         while not self.stop.wait(1.):
             try:
                 self.poll()
+            except TelemetryUnavailable:
+                continue
             except Exception as e:
                 self.error = str(e)
                 return
@@ -73,11 +104,22 @@ class Guard:
     def check(self):
         free = torch.cuda.mem_get_info(0)[0]/GIB
         if self.error:
-            raise MemoryPressure("GPU telemetry failed: "+self.error)
-        own=self.last["process_gib"]
-        # Driver telemetry uses a simultaneous free/own snapshot; own allocations cancel.
-        shared_shortfall=(own is not None and self.last["free_gib"]+own-4 < self.cap-.25)
-        if free<4 or (own is not None and own>self.cap) or shared_shortfall:
+            raise RuntimeError("GPU telemetry failed: "+self.error)
+        with self.mutex:
+            latest = self.last.copy()
+            age = time.monotonic() - self.last_sample_at
+        if age > 45:
+            raise TelemetryUnavailable(f"GPU telemetry stale for {age:.0f}s; waiting for a fresh measurement")
+        own = latest["process_gib"]
+        if own is not None:
+            budget = available_budget(self.requested, latest["free_gib"], own)
+            if budget <= 2 or own > budget or free < 4:
+                raise MemoryPressure(f"GPU memory under pressure: free={free:.2f}, budget={budget:.2f}, own={own:.2f}")
+            if abs(self.cap - budget) >= 0.125:
+                torch.cuda.set_per_process_memory_fraction(budget/self.total, device=0)
+                with self.mutex:
+                    self.cap, self.target = budget, budget - 2
+        if free<4:
             raise MemoryPressure(f"shared GPU headroom changed: free={free:.2f}, telemetry={self.last}")
 
     def reset_observations(self):

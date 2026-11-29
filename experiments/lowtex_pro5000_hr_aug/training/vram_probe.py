@@ -31,7 +31,10 @@ def probe_configs(args,cfg,job):
                             checkpointing=ck,precision=precision,action="trial",correlation_chunk=corr,graph_chunk_size=graph)
                 path = root/"job.json"
                 cached = root/"trial_result.json"
-                if cached.is_file() and read(path)==spec:
+                reuse = cached.is_file() and read(path)==spec
+                if reuse and int(os.environ.get("SLIM_MEMORY_ATTEMPT", "0")):
+                    reuse = read(cached)["status"] == "PASS"
+                if reuse:
                     row = read(cached)
                 else:
                     write(path,spec)
@@ -62,7 +65,8 @@ def probe_configs(args,cfg,job):
     # Compare like precision if an unsupported BF16 kernel forced fallback.
     success = [v for v in success if v["precision"]==precision]
     if not success:
-        raise RuntimeError(f"no safe unfrozen training configuration at R{job['side']}; see {directory}")
+        from .runtime import MemoryPressure
+        raise MemoryPressure(f"no safe unfrozen training configuration at R{job['side']}; see {directory}")
     best = max(success,key=lambda r:r["pairs_per_s"])
     write(directory/"selected.json",dict(**best,selection="highest measured pairs/s within target",time=now()))
     return best

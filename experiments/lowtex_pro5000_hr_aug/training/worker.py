@@ -10,7 +10,7 @@ import traceback
 from argparse import Namespace
 from pathlib import Path
 from ..utils.run_io import EXP,ROOT,config,read,write,now,sha,lock
-from .runtime import Guard,precision_name
+from .runtime import Guard,precision_name,is_memory_failure
 
 
 def unpack(options):
@@ -110,7 +110,7 @@ def run(path):
             from .vram_probe import probe_configs
             probe_configs(args,cfg,job)
             return
-        guard = Guard(args.vram_cap_gib)
+        guard = Guard(args.vram_cap_gib, report/"gpu_memory.json")
         if action=="preflight":
             preflight(args,job,guard)
             return
@@ -173,4 +173,18 @@ def run(path):
 
 
 if __name__=="__main__":
-    run(Path(sys.argv[1]))
+    from .memory_recovery import MEMORY_EXIT, supervise
+    path = Path(sys.argv[1])
+    job = read(path)
+    if job["action"] in ("trial", "prepare"):
+        run(path)
+    elif sys.argv[2:] == ["--attempt"]:
+        try:
+            run(path)
+        except Exception as exc:
+            if not is_memory_failure(exc):
+                raise
+            traceback.print_exc()
+            sys.exit(MEMORY_EXIT)
+    else:
+        sys.exit(supervise(path, job))

@@ -99,3 +99,17 @@ def test_dense_native_focal_matches_original_single_pair():
     torch.testing.assert_close(actual,expected)
     for got,want in zip(torch.autograd.grad(actual,(a,b,t)),torch.autograd.grad(expected,(a,b,t))):
         torch.testing.assert_close(got,want,atol=3e-5,rtol=2e-5)
+
+
+def test_fine_temperature_gradient_under_autocast():
+    from experiments.lowtex_pro5000_hr_aug.models.sparse_correlation import training_fine_logits
+
+    window = torch.tensor([[2., -1.], [1., 3.]]).reshape(1, 2, 1, 2)
+    temperature = torch.tensor(0.009, requires_grad=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits = training_fine_logits(window, window, temperature)
+    assert logits.dtype == torch.float32
+    dots = torch.tensor([[[2.5, 0.5], [0.5, 5.0]]])
+    torch.testing.assert_close(logits, dots / (temperature.detach() + 1e-8), rtol=0.01, atol=0)
+    grad, = torch.autograd.grad(logits.sum(), temperature)
+    torch.testing.assert_close(grad, -dots.sum() / (temperature.detach() + 1e-8).square(), rtol=0.01, atol=0)

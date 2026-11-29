@@ -64,3 +64,13 @@ def test_pose_from_calibrated_synthetic_matches():
     meta=dict(scene="s",pair_id="synthetic",K0=k,K1=k,T_0to1=t,plans=[ResizePlan.make((480,640),640)]*2)
     row=pair_metrics(meta,pixels(xyz),pixels(xyz+t[:3,3]))
     assert row["error"] is not None and row["error"]<.1 and row["epi_correct"]==100
+
+
+def test_training_index_accepts_decimal_bin_with_or_without_extension(tmp_path):
+    from experiments.lowtex_pro5000_hr_aug.data.dataset_adapter import index_path
+
+    index = tmp_path / "index/scene_info_0.1_0.7_no_sfm/0001_0.5_0.7.npz"
+    index.parent.mkdir(parents=True)
+    index.touch()
+    for name in ("0001_0.5_0.7", "0001_0.5_0.7.npz"):
+        assert index_path(tmp_path, name) == index

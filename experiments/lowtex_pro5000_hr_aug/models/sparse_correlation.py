@@ -30,3 +30,12 @@ def edge_logits(a,b,keys,temperature,chunk):
     if chunk<=0:
         raise ValueError("positive correlation chunk required")
     return _EdgeDot.apply(a,b,keys,chunk)/(a.shape[-1]*(temperature.float()+1e-8))
+
+
+def training_fine_logits(window0, window1, temperature):
+    scale = window0.shape[1] ** 0.5
+    a = window0.flatten(2).transpose(1, 2) / scale
+    b = window1.flatten(2).transpose(1, 2) / scale
+    dots = torch.einsum("blc,bsc->bls", a, b)
+    # The backward pass through division by the learned temperature needs FP32.
+    return dots.float() / (temperature.float() + 1e-8)

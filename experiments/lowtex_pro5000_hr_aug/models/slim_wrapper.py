@@ -11,7 +11,7 @@ from src.utils.supervision import spvs_intermediate, compute_supervision_fine
 from .ccfi import CCFI
 from .block_router import BlockRouter
 from .hypothesis_graph import HypothesisGraph
-from .sparse_correlation import edge_logits
+from .sparse_correlation import edge_logits, training_fine_logits
 from .sparse_dual_softmax import dual_logp, select_mnn
 from ..data.supervision_adapter import coarse_truth
 from ..losses.routing_loss import routing_loss
@@ -181,7 +181,16 @@ class CCSMatcher(nn.Module):
                 spvs_intermediate(d,self.native_cfg)
             if len(d["spv_b_ids_it"]):
                 self.core._get_coarse_coord_train(d)
-                self.core._fine_correlation(d)
+                window_size = int(d["coarse_scale"] / d["fine_scale"])
+                windows = []
+                for side in (0, 1):
+                    scale = d["fine_scale"]
+                    if f"scale{side}" in d:
+                        scale = scale * d[f"scale{side}"][d["b_idx_c"]]
+                    windows.append(self.core._extract_feat_window(
+                        d[f"feat{side}_f"], d["b_idx_c"], d[f"coarse_coord_{side}"] / scale, window_size
+                    ))
+                d["sim_matrix_f"] = training_fine_logits(*windows, self.core.fine_temperature)
                 prev = self.core.max_fine_matches
                 try:
                     self.core.max_fine_matches = min(cap,prev)
