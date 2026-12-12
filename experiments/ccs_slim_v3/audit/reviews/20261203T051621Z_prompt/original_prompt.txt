@@ -1,0 +1,142 @@
+# Codex 执行任务书｜CCS-SLiM v3：PRO 5000 端到端训练与低纹理位姿 AUC 验证
+
+你在我的 PRO 5000 服务器上操作 SLiM 仓库。请实际阅读现有代码、实现 v3、运行 CUDA 单测和真实双分辨率 Smoke、修复失败项并交付可复制的启动命令。科学主问题是：在可控推理成本下，按路由熵分配候选块、增加训练中的低纹理有效监督，能否改善**干净 Texture-Poor 开发集的场景等权位姿 AUC@10**。
+
+**本次执行到真实 Smoke 结束并汇报。** 写好且验证 Short、Medium、Full 入口，正式长训由我从 tmux 启动。Smoke 完成后不得自动转入 Short、Medium、Full 或封存测试。不要仅输出方案，也不要用计划值填写实测列。
+
+## 1. 工作区、输入与实验边界
+
+- 所有新增代码、配置、单测、运行缓存、日志、checkpoint 和报告写入 `experiments/ccs_slim_v3/`。原始 SLiM、根目录 train.py/test.py、数据、预训练权重，以及 `experiments/lowtex_e2e_v1/`、`experiments/lowtex_pro5000_hr_aug/`、`experiments/ccs_slim_v2/`、`experiments/ccs_slim_v2_diag/` 只读。保护已有工作树改动，执行前后比对状态。禁写历史目录的日志、缓存和字节码。
+- 以 `git rev-parse --show-toplevel` 定位仓库，允许 CLI/环境变量覆盖根目录、数据、权重、旧 run 与 Python。读取实际选择的 GPU 名称、UUID、驱动、软件版本和可用显存。GPU 单测使用真实 CUDA，可控小张量也放在 GPU；端到端验收必须使用项目真实 Conv-Mamba、GPU、训练数据和位姿求解器。
+- 只读复用官方合法 MegaDepth 训练池、冻结的训练访问序列和 Dev manifest。完整 Dev 为 MD 8 场景 × 32 对、Texture-Poor 1012/1026/1029 各 100 对。日常运行仅访问开发域和合法训练池。Texture-Poor 14 test、MegaDepth-1500、ScanNet-1500 默认 `NOT_RUN`。
+- 精确定位 `medium_adapt_20261128T144231Z`、`v2_medium_01`、诊断 run `20261202T142647713575Z_523e631f`。报告保留权重/manifest/求解器/代码身份、运行精度、分辨率、聚合和数据覆盖。历史样本、求解器或输出存在差异时保留历史行和差异原因。历史 P0/P1/P2 无需重训。
+- 先在 v3 目录落盘 `protocol_frozen.md` 和 `configs/gate.yaml`，记录哈希。下面的门槛是本次诊断的预登记选择；在看到任何 v3 Dev 成绩前确定。每阶段跑相应 CUDA pytest；发现可恢复问题即修复并重验。
+
+## 2. 第一阶段：在真实 v2 路径核实 Dual-Softmax 与 LHG
+
+上一轮 P4_v2 的 43.615 ms 是整个 LHG 阶段的中位耗时。K=16 时打开 LHG 残差，TP@10 相对同权重置零增加 1.039 分。旧 v1 仓库可见实现先由边 logits 和块路由分数选 Top-M，再对修改后的全边集做归一化。以服务器这次实际加载的 v2 为准。
+
+1. 以冻结 P4_v2、R1216、K=16、coarse_thr=0.1、Top-N=None、LHG 开启、RRU-2 为复现入口。沿真实调用栈逐对记录完整去重边集 Dual-Softmax 的调用次数、边数和 CUDA Event 耗时，另记局部 Top-M softmax、行/列 LSE、图聚合和残差写回。一次 Dual-Softmax 含一个行归一化和一个列归一化。前向计数和反传重计算分开。
+2. 记录实际 Top-M 选择分数、是否融合块路由分数、训练与推理差异。**若已有一次全边归一化，直接保留 v2 原生实现，报告“已核实单次”，不给 v3 计入虚构的节时。** 若有重复且第一份结果无人使用，仅在 v3 适配层移除，固定权重、K、阈值核对边集、Top-M、归一化概率、最终坐标及位姿，再独立测无插桩延迟。
+3. 如果前置归一化实际参与候选排序、损失或节点特征，主实验保留原选择语义。若实现 `--score-policy raw_topm`，单独做**零训练排序消融**，一次全边归一化放在残差写回之后，非 Top-M 边仍参与行列竞争。报告 Top-5 交集比例、MD 可评 GT 的 Top-5 命中率、干净 TP/MD AUC 及延迟。语义改变时按新算法报告，不并入下面 A/B/C 主对照。
+4. 生产路径以完整去重稀疏边集计算 `log_pij = 2*sij - row_lse[i] - col_lse[j]`，保留原有温度与损失口径；数值敏感归约用 FP32。禁止构造完整的 1/8 全图跨视图相关矩阵后再 mask。小图 masked-dense reference 仅用于测试。主线沿用 Top-M=5、维度 64、源邻度 4、最大图度 12、一层图聚合、零初始化输出头、`delta=2*tanh(raw_delta)`。将增量仅写回对应边。离散索引可停止梯度，已选特征和分数保留端到端梯度。
+5. 同输入运行原 v2 与 v3 兼容入口的固定 K=16。优先先比输入 hash、坐标和匹配，随后比固定输入下的位姿。记录历史 `OUTPUT_DIFFERENCES` 的状态；同机实测行作为本轮比较依据。Smoke 用固定 Dev 子集完成接线检查，完整零训练对照见下一节。
+
+## 3. 第二阶段：不训练，验证熵是否能分配有用的额外候选
+
+在**相同冻结 P4_v2 权重**上，用第 2 节确定的原生选择规则、coarse_thr=0.1、Top-N=None、LHG 与 RRU-2 比较以下四种路由。每项使用同一批图像对、相同几何和位姿求解器。
+
+| 路由 | 用途 |
+|---|---|
+| 固定 K=16 | 本轮 TP 精度参照 |
+| 固定 K=8 | 简单且与自适应名义预算相近的参照 |
+| Adaptive 6/12，高熵块占有效源块的 35% | 检验按熵分配的价值 |
+| 随机 6/12 | 每个图像对、每个方向与 Adaptive 使用相同数量的大 K 块，只替换块身份。固定随机种子并按 pair ID 派生；完整诊断用三个预登记种子 0/1/2，分种子报告 |
+
+名义平均 K 为 8.1。双向并集、Halo、去重及原有边预算会改变实际工作量。分别记录分配前后各方向块数、双向并集块对数、Halo 后原始边数、唯一边数、最终保留边数、超限对数、峰值显存和干净 matcher 延迟。成本有差异时，结论标出实际差值。
+
+**路由实现。** 以 1/32 块级相关计算熵。对每个方向、每个有效源块，仅在合法目标块上按冻结温度求 softmax。用有效目标数 N 的 log(N) 归一化 Shannon 熵。N=0 分配 0 条，N=1 熵取 0；掩掉 padding，K 截至合法候选数。在每个图每个方向的可分配源块内按熵排序，排名前 35% 使用 K_high，排除没有候选的源块；用确定的取整和稳定索引打破同分，报告实际比例。支持 `--k-low`、`--k-high`、`--high-entropy-ratio`、`--route-temperature`。温度从原生定义读出，若原始即温度缩放后的 logits，默认不重复缩放。k_low=k_high 应与对应固定 K 路径等价。原生双向并集、halo_radius_coarse_grid=1、合法掩码和真实稀疏计算均保留。训练与推理走同一预算规则，训练期沿用 v2 的 GT 注入退火，评估一律关闭 GT 注入。
+
+**机制诊断。** 使用有深度 GT 的 MD Dev，比较同权重下 K=6 与 K=12 对同一源块的差异（可重用严格等价的路由记录；端到端成功数须来自实际前向）。按预先固定的熵分组，同时分 LT/Other，报告正确块新增入池、正确边经 Halo 保留、最终匹配救回/丢失/净增、分母。分开预测路由和注入后训练路由。TP 没有可靠稠密 GT，只给位姿、覆盖、极线一致性。避免把“高熵”自动解释成“低纹理”或“扩大 K 后必然受益”。
+
+Smoke 在固定小样本上跑通四种策略。Short 正式开始时执行一次完整冻结 Dev 对照，同一身份的完整回执可复用；零训练结果描述已有权重的行为，不因一次冻结权重表现差就取消 A/B/C 的训练比较。
+
+## 4. 模型、预算与单变量训练矩阵
+
+模型公共部分为真实 Conv-Mamba、96 维 CCFI、上述原生 LHG、RRU-2。保持 bidirectional_routing=true、norm_filter=false、route_loss_weight=0.4、rank_loss_weight=0.05、graph_chunk_size=4096、route_block_chunk=256、workers=6。block/topk 分块不得改变归一化边集或 GT 口径。本轮不加入 Dustbin、额外置信度头、强制 Top-N 或新的姿态求解器。
+
+| ID / CLI 名称 | 路由 | Texture Dropout | 科学比较 |
+|---|---|---|---|
+| A / `fixed8` | 固定 K=8 | 关 | 训练预算与名义路由预算对照 |
+| B / `adaptive` | 熵 6/12，35% 大 K | 关 | B−A 估计替换路由策略的效果 |
+| C / `adaptive_texdrop` | 与 B 相同 | 开 | C−B 估计在相同架构上使用增强的效果 |
+| D / `fixed8_texdrop` | 与 A 相同 | 开 | 可选补充。若 B 优势不明而 C−B 有收益，用 D−A 复核简单路由上的数据增益，默认不启动 |
+
+所有训练组各自从官方 `megadepth_19epochs.ckpt` 出发，新模块用相同初始化和相同种子，保存初始身份；禁止互相暖启动。Stage 2 接续同一模型 Stage 1 的 last、优化器和调度状态。等效 batch=16；每个模型的预算独立计算。
+
+| mode | R1024 更新数 | R1216 更新数 | 每模型曝光 | 默认执行范围 |
+|---|---:|---:|---:|---|
+| smoke | 10 | 10 | 320 对 | 本次实跑 A/B/C，合计 960 对训练曝光 |
+| short | 1,000 | 1,000 | 32,000 对 | 用户启动后三组完整运行，合计 96,000 对 |
+| medium | 5,000 | 3,000 | 128,000 对 | 用户显式选定模型，保留相关的同预算对照 |
+| full | 10,000 | 6,000 | 256,000 对 | 用户显式选择后的扩展验证，标注与历史 128k 的预算差异 |
+
+统一 MegaDepth 合法训练访问序列，记录每次更新的样本 ID 摘要与实际曝光数。R1216 的有效长边为 1200，按 v2 规则右/底补齐到 32 的倍数并传递有效掩码，保持非方形图像、内参和 GT 对齐。前 ceil(0.15 × 本 mode 总更新数) 步 head_only，随后解冻进入 end_to_end；计数跨阶段连续。沿用 v2 的 AdamW、cosine、损失归一化和 BN running stats 冻结，解冻期主干 LR=2e−5，新模块 LR=1e−4；BF16 训练、FP16 推理。模型、采样、增广、细监督的种子分别沿用 66/166/266/366，分别管理 RNG；路由随机对照使用独立 RNG。Probe 与验证不消耗正式训练游标。三组使用同一 checkpoint 提名规则，禁止从多个 solver 种子或多次验证中事后分别挑最好值作为组间差。
+
+## 5. Texture Dropout：只改变训练图像外观
+
+实现 `data/texture_dropout.py`，由模型配置决定启用。兼容显式 `--texdrop`，对单组 C/D 可确认开启；遇到 A/B 或混合模型列表时不得全局覆写组别，报清楚冲突。在训练图像的有效像素、网络归一化前操作，读取真实数据管线的 RGB 或灰度，不改变原生灰度化和几何流程。每对触发概率 0.5；每个被选视图取 1–3 个连续区域，有效区域内并集占比 15%–45%，做局部平滑、对比度压缩和轻微噪声。把收缩系数语义写清，例如 `I'=(1-a)*I_blur+a*region_mean+noise`，a∈[0.60,0.85]，按原动态范围裁剪。将视图选择、平滑核、噪声尺度、边界混合宽度等实际配置在实验前落盘。选择双侧时独立生成区域，禁止把相同像素坐标的遮罩当作跨图对应。区外及 padding 不变，不修改内参、位姿、深度、坐标或几何 GT。强度设计避免人为制造明显遮罩边框。
+
+只在 C/D 的训练分支启用。用独立增广 RNG，按 seed、逻辑样本访问号和方向派生，使 worker 数和重试不会改变已承诺样本的增强。A/B 无增强，所有组使用相同的干净验证图像。
+
+**必须回答有效监督是否增加。** 沿用各分辨率 v2 冻结的 Sobel 纹理定义和阈值。计数时固定源侧几何有效 GT 粗格分母，对同一图像对的增强前后分别计算 `有效 GT 粗格中满足 LT 的数量 / 有效 GT 粗格总数`。分别报原生 LT、由 Other 转为 LT 的新增格、反向变化、增强触发率及实际覆盖面积。按固定频率抽样累计即可，报告抽样范围和分母。验证集只按干净图像划分。触发率、LT 占比和早期观测到的“2.96% 梯度投影份额”分别报告；如未复测梯度投影，留空。真实样本可含平坦区和噪声，GPU 单测在受控纹理输入上检查降纹理效果，真实数据统计前后分布。
+
+## 6. 开发评测与决策
+
+- **主指标**为干净 TP Dev 的场景等权 AUC@10，AUC 用 0–100 尺度，差值用“分”。同时报 TP/MD AUC@5/10/20、三个 TP 场景各自 AUC@10、匹配数及位姿失败数。复用原坐标、求解器、阈值、随机种子及重复聚合。所有预期 pair 均留回执，匹配不足或求解失败按原协议进入 AUC 分母；损坏输入及实现错误单列。
+- MD 另报固定分母的 LT/Other Recall、Halo Recall、GT rank、LT precision、LT EPE 和 LHG 残差饱和率。TP 另报统一坐标/单位下的 Sampson 合格比例和 32 px 有效网格覆盖率；能复用同一诊断实现时，补两视图上通过 GT 极线检验的匹配所覆盖的网格比例。几何诊断指标不替代位姿主指标。
+- 完整 Dev 对照在同台机器、同精度、同一批 pair 上复测 P4_v2 默认 K16、P3_v1，测速预算同机复测 P1。部署参考另列旧 P4_v2 K6/thr=0.2；若要作当前差值，先同机跑这一行。外部 SURE/JamMa 若已有可比 300 对记录可导入；已就绪的适配器可在独立评测入口使用相同 manifest、坐标和求解器。缺失则记 SKIPPED，报告缺项，旧 36 对数据单列。外部设备或环境缺项不阻塞主训练。
+- 各模型保存逐对旋转/平移/综合误差、候选与最终匹配数、失败原因。比较时匹配 pair ID 和方向，主表保持原 solver 设置。入选组额外在同一份缓存匹配上用相同的预登记 solver 种子重算，以估计求解波动。固定 3 个 TP 场景内可按场景分层配对重采样图像对，给条件于这三个场景的区间；有共享帧/袋时记录相关性，优先在可行时按袋/关联组重采样。不得将这种区间或多次求解解释为多训练种子、跨场景泛化证明。
+- **Smoke** 仅给软件 PASS/FAIL，所有科学判断记为未评估。使用固定小 Dev 子集（例如 MD 两个场景各 1 对，TP 三个场景各 2 对），测速也限制在该子集，记录 pair ID。Smoke 的耗时仅作调试。
+- **Short 筛选规则**写入 gate.yaml。对 B−A、C−B 分别评估。完整可比数据下，相对同预算对照的主 TP@10 点估计上升且 MD@10 降幅 ≤0.5 分时列为 Medium 候选；逐场景方向、区间、实际唯一边数、延迟、增强后的有效 LT 监督变化均须并列。区间跨零写“候选，证据尚不确定”。路由预算不相当时写清实际成本，禁止宣称等成本胜出；增强未增加有效 LT 监督时不作机制归因。两项对照均无收益时不推荐照搬组合长训。若仅 C−B 显示收益，优先建议手动补 D 的 Short。
+- **Medium 决策**分三列：方法对照（B−A、C−B 或 D−A）、论文精度候选、部署候选。精度候选与同轮默认 P4_v2 对比，主 TP@10 上升且 MD@10 降幅 ≤0.5 分，并逐项对比 P3_v1；部署候选另需 matcher 中位延迟 ≤1.10× 当次 P1。沿用 v2 的低显存目标时以同机 P1 的 40% 为 peak reserved 上限。完整性不足记 INSUFFICIENT_EVIDENCE；数值不达标记 NO_GO；点估计通过但 TP 配对区间跨零时标注待复验，不宣称显著。本任务书对封存解锁采用以下预登记标准：相对同机 P4_v2 的 TP@10 配对差 95% 区间下界 >0、MD@10 降幅 ≤0.5 分、延迟 ≤1.10×P1、peak reserved ≤0.40×P1、开发样本完整且身份已冻结。区间重采样方案与种子在首个 v3 成绩前写明；三个场景的推断范围要随结果报告。两类候选可不同；若无合格者如实报告。256k 与 128k 分开。
+- **封存测试**入口可保留 `--eval-sealed-test`。Smoke/Short 永不加载正式数据。后续须由用户显式发起，同时具备合格开发门禁、已冻结的单个 checkpoint/solver/配置/代码身份；每域只提交一次既定正式结果。数据发现、预检或 pytest 也不得预览封存集来选型。
+
+## 7. PRO 5000 显存保护、运行状态和测速
+
+实现 `training/vram_probe.py`。默认进程上限 `--vram-cap-gib 44.0`，稳态训练目标 peak reserved ≤40 GiB；启动、探档和每个正式更新的资源准入均要求预估整卡 free ≥10 GiB，低于余量时暂停新分配。分别测 allocator allocated/reserved、驱动侧进程占用（若可得）和设备 free。计算新增显存时只扣预计新增的部分，避免把已有占用重复扣减。共享负载随时变化，不把瞬时 free 当作保证。Probe 前作余量检查，按 2/4/8/16 递增，仅在仍能安全探测时进入下一档；无法安全试的档记原因。覆盖 head_only/end_to_end、真实梯度、AdamW 状态物化和验证切换。每组各分辨率选符合资源条件且实测 pairs/s 最高的档，梯度累积到 BS=16。训练中监测；资源不足时安全退出本次更新，释放本任务资源、等待或降档，从最后已提交更新恢复。不得操作同卡其他进程。
+
+单个优化更新为提交边界。原子保存或由最近完整 checkpoint 可重放地恢复模型、优化器、LR/scheduler、必要的 AMP 状态、各 RNG、阶段、采样/增广游标、已提交曝光数；丢弃中断时的部分累积梯度。按 `reports/<mode>/<run_id>/` 隔离；`reports/progress_<mode>.json` 作为索引，run 锁防止重复 worker。恢复先核对代码、配置、输入身份和文件完整性；改名运行不得覆盖历史行。资源重试不改变组别或沉默降低 K/边预算。
+
+性能报告分两种。正常 matcher 无插桩计时以对齐后的 GPU 输入开始，输出完成后同步；按 v2 固定 100 对、30 次预热、3 次重复、R1216、FP16、batch=1，报中位、P95 和 peak allocated/reserved。另跑 CUDA Event 的七段剖面：backbone、CCFI、路由/去重、稀疏打分与归一化、LHG、细匹配/RRU、其他。明确初次/再次全边归一化的实际归属、P1 原生粗匹配及未归属时间；每次调用只计一次。分清整段和子项。用同轮同配置隔离验证算子优化或 K 变化的耗时，记录设备负载，不用阶段中位数之和替代整网中位数。
+
+## 8. 入口、实时进度与报告
+
+实现 `scripts/run_v3_pipeline.sh`、`training/train_v3.py`、`training/summarize_results.py`，放在 v3 目录。Shell 用 `set -euo pipefail`，导出 `PYTHONUNBUFFERED=1`、`PYTHONDONTWRITEBYTECODE=1`；按实际 PyTorch 版本支持情况使用 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 并记录。前台和 tmux 使用 tqdm 单行刷新；每隔 `--log-every 50` 次优化更新及每次验证另写干净结构化日志，不把终端控制字符写入 train.log。
+
+CLI 至少支持 `--mode smoke|short|medium|full`、`--models`、`--gpu`、`--vram-cap-gib`、`--k-low`、`--k-high`、`--high-entropy-ratio`、`--route-temperature`、`--lhg-max-delta`、`--log-every`、`--tqdm-refresh`、`--run-id`、`--resume-pipeline`、`--repo-root`、`--data-root`、`--texturepoor-root`、`--weights`、`--v1-report`、`--v2-report`、`--diag-run-dir`、`--python`、`--eval-sealed-test`、`--help`。组别决定增强开关，记录解析后的最终配置。Medium/Full 明确给出模型列表，避免误启全部组。
+
+流水线串联 preflight → 身份与 v2 调用审计 → 冻结权重路由对照 → 各组 Probe 和两阶段训练/开发验证 → 独立测速及剖面 → 汇总报告。训练、验证和测速均显示进度。训练显示 model、res、phase、已提交 step/total、ETA、loss/route/rank、lr_bb/lr_new、reserved/cap、pairs/s。验证后立即打印 MD@10、TP@10、三个 TP 场景、Epi、LT、Halo、延迟和显存；未测速字段用 N/A。
+
+每个 run 输出 `final_comparison.csv`、`final_comparison.md`、中文 `FINAL_RESEARCH_REPORT.md`、`NEGATIVE_RESULTS.md` 和机器可读门禁回执，同时保存审计、逐对、逐场景、路由诊断、增强统计、Probe 和性能明细。表中覆盖 P0/P1/P2/P3_v1/P4_v1/P3_v2/P4_v2 与本轮已训练组，区分 imported、同机复测、当前训练、缺失。报告可从落盘产物独立重建；部分完成时保留样本覆盖与原因。报告明确各模型的真实 microbatch、s/step、pairs/s、净训练时长、含验证的总墙钟、显存和相对基线差值。
+
+## 9. 本次 GPU 验收、停点和交接
+
+在服务器仓库根目录实际执行下列命令，修复能恢复的失败；在 `test_report.md` 记录退出码、GPU 身份、实际耗时与精度/数值容差。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1
+python -m compileall -q experiments/ccs_slim_v3
+bash -n experiments/ccs_slim_v3/scripts/run_v3_pipeline.sh
+bash experiments/ccs_slim_v3/scripts/run_v3_pipeline.sh --help
+CUDA_VISIBLE_DEVICES=0 python -m pytest -q -o cache_dir=experiments/ccs_slim_v3/.pytest_cache experiments/ccs_slim_v3/tests/
+bash experiments/ccs_slim_v3/scripts/run_v3_pipeline.sh --mode smoke --gpu 0 --models fixed8,adaptive,adaptive_texdrop --vram-cap-gib 44.0 --run-id v3_smoke_01
+git status --short --untracked-files=all
+```
+
+最少验证以下行为。
+
+1. CUDA 稀疏归一化在相同边集/相同最终 logits 下与小图 masked-dense reference 前向及梯度等价，覆盖空边、单边、重复输入去重、padding 和不同 batch。核实全边调用次数；如声称减少次数，提供改前/改后证据。单测的 DS 等价性与 Top-M 选择语义分别检查。
+2. LHG 零初始化时 `delta=0`、边界满足 |delta|≤c，输出层收到有限非零梯度；受控更新后分别证明图层、CCFI 和真实解冻 Conv-Mamba 收到有限非零梯度。验证 head_only 和 BN running stats 冻结、RRU 恰好两次前向迭代。
+3. 高熵分配、固定 K 退化、两方向预算、随机等额分配、GT 注入开关和 padding 均正确。统计实际唯一边数，严格检查小尺寸已知样例的期望边集；真实数据节省多少由实测决定。
+4. Texture Dropout 的有效区域/边缘、噪声范围、区外像素与几何张量、冻结 Sobel 前后统计可复核。A/B 与验证关闭增强。相同访问记录在重放时可得到相同增强。
+5. Smoke A/B/C 各真实执行 10+10 个 optimizer 更新，覆盖热身、解冻、两次分辨率、位姿评估、显存 Probe、七段剖面和四份报告。用短的受控中断对照验证恢复后的步号、曝光、LR、下一批 ID 和增强参数；在硬件确定性允许的容差内检查状态。验证 Smoke/Short 不共享完成标记，受保护目录无本次写入，封存域无访问。
+6. 实现、真实工程验收和科学指标分别报告。有测量缺口写明具体环节，不用合成结果补真实 Smoke。若代码可修复，修复后继续。若确实不可访问指定服务器、数据、权重或环境，大项给出可重现的错误与已完成部分，不冒报 GPU PASS。
+
+Smoke 结束后先向我报告：v2 每对全边 DS 真实次数及 Top-M 来源；三个组的更新步数、microbatch、峰值 reserved、最低观测 free、七段实测与限制；增强前后有效 LT 监督的分子/分母；测试状态、报告目录、下一步 Short 命令。到此停下，等待我启动正式训练。
+
+README 与回执中提供下列命令，保证它们匹配实际 CLI。Medium 以下为 Short 支持 B/C 时的示例；若选择其他组，给对应模型及对照的命令。
+
+```bash
+# 从服务器仓库根目录手动启动三组 Short
+tmux new-session -d -s ccs_v3_short 'bash experiments/ccs_slim_v3/scripts/run_v3_pipeline.sh --mode short --gpu 0 --models fixed8,adaptive,adaptive_texdrop --vram-cap-gib 44.0 --run-id v3_short_01'
+tmux attach -t ccs_v3_short
+
+# 根据 Short 决定后手动启动 Medium（示例：复核同架构的增强收益）
+tmux new-session -d -s ccs_v3_medium 'bash experiments/ccs_slim_v3/scripts/run_v3_pipeline.sh --mode medium --gpu 0 --models adaptive,adaptive_texdrop --vram-cap-gib 44.0 --run-id v3_medium_01'
+
+# 在原进程已结束后恢复同一 Medium
+bash experiments/ccs_slim_v3/scripts/run_v3_pipeline.sh --mode medium --gpu 0 --models adaptive,adaptive_texdrop --vram-cap-gib 44.0 --run-id v3_medium_01 --resume-pipeline
+```
+
+现在从第 1 节开始，在服务器完成实现与真实 Smoke，并按第 9 节交接。

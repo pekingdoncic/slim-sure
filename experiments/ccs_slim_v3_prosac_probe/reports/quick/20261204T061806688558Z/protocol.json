@@ -1,0 +1,604 @@
+{
+  "mode": "quick",
+  "run_id": "20261204T061806688558Z",
+  "host": "ai-px",
+  "cpu": "INTEL(R) XEON(R) GOLD 6530",
+  "python": "3.10.22",
+  "numpy": "1.26.4",
+  "opencv": "4.11.0",
+  "opencv_build": "fa385121545f26c6eea79306c8cc3bb7c01ad50cb8d75fc54ad6a296f6ad9a2f",
+  "workers": 1,
+  "nice": 19,
+  "opencv_threads": 1,
+  "opencl": false,
+  "write_isolation": "Landlock ABI 4; writes restricted to probe subtree; protected-handle test PASS",
+  "source_run": "v3_short_01",
+  "source_identity": "f56cab802550f77ba34dcb7a3beee946c50d8db53ea425eb306f3776104455ad",
+  "weights": {
+    "P4_K8": {
+      "model": "P4_K8",
+      "weight_sha256": "ec54385c30f97686dfc32226156ad52eec539008c1279d5ad3d640f122cbe4c8",
+      "eval_identity": "592700e6b1e7120ac2c6400313f8eae66d4d0c493ddc2c0fbf6b0068716b01c1",
+      "rru": 2,
+      "K": 8,
+      "side": 1216,
+      "source": "frozen_routes/K8",
+      "complete_dev": {
+        "md": 73.84389398744447,
+        "tp": 7.118447006095902
+      }
+    }
+  },
+  "manifest_sha": {
+    "md": "676342cbcbe2af794947751d7dfab4540701b045e7a448340fd76791dc423d3c",
+    "tp": "dcc6d6af9d485c6b5476f3d1e41941dd03a763e39c31cee30ca97b6083178c94"
+  },
+  "code_sha": {
+    "science.py": "4165da9224479201df08fc0c3eab07bce1f064aca8fa7dc495b0ab9a4533180e",
+    "archive.py": "a99089bc7522bdb60694d1f0f67117c10ae3da7bed459d047e60e06a1f5d3ad1",
+    "probe.py": "d9ba0233ba2ceee6652427080ce1b94423d42d20ba9b9a51fdcf7a86c15332fb"
+  },
+  "source_sha": {
+    "utils/metrics.py": "703b78ca9784bef44bccfc11bbff09453c249f610c8cbf7acfaf31cd6475a165",
+    "experiments/ccs_slim_v2_diag/diag/native.py": "8c8401bdae1cc3f38bc18a1b910570ea2747379731dde1ab5bbb3c7014f8ed23",
+    "experiments/lowtex_pro5000_hr_aug/evaluation/pose.py": "23d16555defe34e4464eef2d49e0f1b7e624676a5c018c9b62b7d95b3635bf7a"
+  },
+  "plan_sha": "82a2e3ba1e72c5b5fc995322e4e2a218deebca0e41dc537cbf5a56e8983a0f5f",
+  "budget_s": 300.0,
+  "seed": 66,
+  "confidence": 0.99999,
+  "maxIters": 1000,
+  "threshold_original_px": 0.5,
+  "threshold_normalized": "0.5 / mean(K0.fx,K1.fy,K0.fx,K1.fy) from native estimate_pose",
+  "solvers": {
+    "RANSAC": 8,
+    "USAC_PROSAC": 37,
+    "USAC_MAGSAC": 38
+  },
+  "sampling": "A classic; B/C/D OpenCV USAC_PROSAC preset (progressive ranked sampling); MAGSAC independent preset",
+  "rng": "cv2.setRNGSeed(66) before every call. The actual method-enum overload has no per-USAC randomGeneratorState argument; its internal state is not claimed to equal 66. Ranking PCG64 is independent.",
+  "tie_rule": "native archived row index ascending; no deduplication",
+  "score_source": "native.confidence: FP32 row-softmax(i→j) × column-softmax(j→i) of sim_matrix_f at (m_idx_it,i_idx_it,j_idx_it), after matched_original live filtering",
+  "retain_rule": "ceil(fraction × N), prefix",
+  "coordinates": "Array p=(x0,y0), q=(x1,y1), original pixel coordinates in 0to1 order after masked unpadding and native inverse resize. Valid rectangle [0,w) × [0,h) at both ends; no additional filtering.",
+  "mask_alignment": "estimate and best recoverPose masks in solver order. Native index at position j = indices[j]; null means unavailable",
+  "sampson": "F=K1^-T [t]x R K0^-1; squared Sampson in original px²; pass numerator <= denominator (1 px²), denominator > float64.tiny and norm(F)>=1e-15",
+  "coverage_rule": "Occupied 32px cells of in-frame eligible points / (ceil(w/32)*ceil(h/32)); pooled endpoint numerators and denominators across specified pairs",
+  "auc_rule": "scene-wise native recall-curve trapezoid at 5/10/20° on 0–100, then equal observed scenes; failures enter as +infinity; empty scenes NA",
+  "replay_atol_deg": 1e-07,
+  "replay_rtol": 0,
+  "auc_atol": 1e-09,
+  "truth": "GT and noisy GT are diagnostic only",
+  "random_rule": "first 128 bits SHA256 canonical JSON [prosac-probe-v1,66,dataset,scene,pair_id,direction,ordering,number] into PCG64",
+  "noisy_rule": "add sigma * fixed-seed standard normal to original finite squared Sampson error, calibrate sigma by per-pair rank correlation; undefined entries last, no member removed",
+  "fixed_93": [
+    "1029/0/260",
+    "1029/0/280",
+    "1029/0/40",
+    "1029/0/70",
+    "1029/10/60",
+    "1029/10/70",
+    "1029/10/80",
+    "1029/100/160",
+    "1029/100/180",
+    "1029/100/200",
+    "1029/100/290",
+    "1029/100/70",
+    "1029/110/180",
+    "1029/110/210",
+    "1029/110/350",
+    "1029/110/40",
+    "1029/110/430",
+    "1029/110/440",
+    "1029/110/60",
+    "1029/120/150",
+    "1029/120/280",
+    "1029/120/310",
+    "1029/130/150",
+    "1029/130/200",
+    "1029/130/210",
+    "1029/130/300",
+    "1029/130/320",
+    "1029/130/40",
+    "1029/140/160",
+    "1029/140/270",
+    "1029/140/290",
+    "1029/140/320",
+    "1029/140/330",
+    "1029/150/180",
+    "1029/150/240",
+    "1029/150/70",
+    "1029/160/170",
+    "1029/170/210",
+    "1029/170/70",
+    "1029/170/80",
+    "1029/180/190",
+    "1029/180/240",
+    "1029/180/300",
+    "1029/190/290",
+    "1029/20/30",
+    "1029/20/300",
+    "1029/20/370",
+    "1029/20/60",
+    "1029/20/70",
+    "1029/200/260",
+    "1029/200/290",
+    "1029/210/220",
+    "1029/210/270",
+    "1029/210/60",
+    "1029/220/270",
+    "1029/220/310",
+    "1029/220/60",
+    "1029/230/270",
+    "1029/230/60",
+    "1029/240/290",
+    "1029/240/300",
+    "1029/240/330",
+    "1029/240/350",
+    "1029/240/50",
+    "1029/250/260",
+    "1029/250/280",
+    "1029/260/80",
+    "1029/270/280",
+    "1029/280/60",
+    "1029/290/300",
+    "1029/290/330",
+    "1029/290/370",
+    "1029/290/90",
+    "1029/30/80",
+    "1029/300/360",
+    "1029/300/430",
+    "1029/300/440",
+    "1029/310/40",
+    "1029/310/80",
+    "1029/320/430",
+    "1029/330/450",
+    "1029/350/370",
+    "1029/350/60",
+    "1029/360/370",
+    "1029/360/450",
+    "1029/360/50",
+    "1029/370/40",
+    "1029/370/90",
+    "1029/40/90",
+    "1029/430/90",
+    "1029/450/80",
+    "1029/50/80",
+    "1029/70/90"
+  ],
+  "feature_status": "RRU_FEATURES_NOT_CACHED",
+  "epe_status": "No aligned per-final-match archived EPE/visibility arrays in these NPZs. No EPE arm.",
+  "methods": [
+    {
+      "name": "A",
+      "solver": "RANSAC",
+      "ordering": "native",
+      "number": 0,
+      "fraction": 1.0
+    },
+    {
+      "name": "B",
+      "solver": "USAC_PROSAC",
+      "ordering": "random",
+      "number": 0,
+      "fraction": 1.0
+    },
+    {
+      "name": "C",
+      "solver": "USAC_PROSAC",
+      "ordering": "score",
+      "number": 0,
+      "fraction": 1.0
+    },
+    {
+      "name": "D",
+      "solver": "USAC_PROSAC",
+      "ordering": "gt_sampson",
+      "number": 0,
+      "fraction": 1.0
+    }
+  ],
+  "random_ids": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "noise_seeds": [
+    701,
+    702,
+    703,
+    704,
+    705
+  ],
+  "plan": [
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/110/140",
+      "direction": "0to1",
+      "manifest_ordinal": 0,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/400/450",
+      "direction": "0to1",
+      "manifest_ordinal": 100,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/100/290",
+      "direction": "0to1",
+      "manifest_ordinal": 200,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0008",
+      "pair_id": "287087ca9010ad7dae8a20397d97fd206891857c01fc0d0ca07d81dc976695d9",
+      "direction": "0to1",
+      "manifest_ordinal": 0,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0019",
+      "pair_id": "14622359eed84b17377bc5875f6401b0ef71232a4e0663ac41e0ce3113f05de4",
+      "direction": "0to1",
+      "manifest_ordinal": 32,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0021",
+      "pair_id": "5067c1862063278270d07b7ed3df5dd4a1d35aba75567263b20fbd509fb65699",
+      "direction": "0to1",
+      "manifest_ordinal": 64,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0024",
+      "pair_id": "499648ce8f8ec9ad047fc84efa326a2eac1d877187ecb1cb17a4b38b88e487ff",
+      "direction": "0to1",
+      "manifest_ordinal": 96,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0025",
+      "pair_id": "1c4d7a6c16893963f3b4c5a779547624116126b43cdb1c914597e8cd7937d030",
+      "direction": "0to1",
+      "manifest_ordinal": 128,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0032",
+      "pair_id": "e5b6f9a60f6b2d1273716b2a90896a27659c402fd08dda222b391a97390ab81b",
+      "direction": "0to1",
+      "manifest_ordinal": 160,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0063",
+      "pair_id": "a36e255eed23eb34279593f03055322157911ab6c94dd43be9179e8196899ef2",
+      "direction": "0to1",
+      "manifest_ordinal": 192,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "1589",
+      "pair_id": "106179de068e40f9a4062fbb9bcb244423570b77d99090adca3ac1a0436c200b",
+      "direction": "0to1",
+      "manifest_ordinal": 224,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/210/400",
+      "direction": "0to1",
+      "manifest_ordinal": 11,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/300/470",
+      "direction": "0to1",
+      "manifest_ordinal": 111,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/230/60",
+      "direction": "0to1",
+      "manifest_ordinal": 211,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0008",
+      "pair_id": "59a0dca1fa45a36a7952645e0fc32b77246c6c19189514dbc5dee1488fb8957f",
+      "direction": "0to1",
+      "manifest_ordinal": 31,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0019",
+      "pair_id": "b53505106c6102a4722e661ed5d9de6e82618ae74601da6498939a29ccb69ae2",
+      "direction": "0to1",
+      "manifest_ordinal": 63,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0021",
+      "pair_id": "cf40864d4f11f0b0bd3db21b0b4d42d341d287e7588ab6f8d0ebe5343322b606",
+      "direction": "0to1",
+      "manifest_ordinal": 95,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0024",
+      "pair_id": "21e53c8e7be8adc0a9bf21d6b78a9228fc4d936c876e5cf9f02c6f782df103f9",
+      "direction": "0to1",
+      "manifest_ordinal": 127,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0025",
+      "pair_id": "0f33d7920c41ae94617698474c16bfb661a6bcf937bad548409c7d4efc512b45",
+      "direction": "0to1",
+      "manifest_ordinal": 159,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0032",
+      "pair_id": "e852939a378c1a075ca4c7307f65fbfed1e844037882beda5b3214a17ec6df40",
+      "direction": "0to1",
+      "manifest_ordinal": 191,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "0063",
+      "pair_id": "ef3cc640d37195be879c17efff58eefc783f4708ce40fcfc3679537f29921600",
+      "direction": "0to1",
+      "manifest_ordinal": 223,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "md",
+      "scene": "1589",
+      "pair_id": "7775d256c7562944998e89e0e834ecc90855b0388bc1c664d7c50c4604a96f5d",
+      "direction": "0to1",
+      "manifest_ordinal": 255,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/320/390",
+      "direction": "0to1",
+      "manifest_ordinal": 22,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/110/370",
+      "direction": "0to1",
+      "manifest_ordinal": 122,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/350/60",
+      "direction": "0to1",
+      "manifest_ordinal": 222,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/390/410",
+      "direction": "0to1",
+      "manifest_ordinal": 33,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/220/240",
+      "direction": "0to1",
+      "manifest_ordinal": 133,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/310/40",
+      "direction": "0to1",
+      "manifest_ordinal": 233,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/140/270",
+      "direction": "0to1",
+      "manifest_ordinal": 44,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/240/460",
+      "direction": "0to1",
+      "manifest_ordinal": 144,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/0/280",
+      "direction": "0to1",
+      "manifest_ordinal": 244,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/110/350",
+      "direction": "0to1",
+      "manifest_ordinal": 55,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/140/330",
+      "direction": "0to1",
+      "manifest_ordinal": 155,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/10/60",
+      "direction": "0to1",
+      "manifest_ordinal": 255,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/210/260",
+      "direction": "0to1",
+      "manifest_ordinal": 66,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/100/320",
+      "direction": "0to1",
+      "manifest_ordinal": 166,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/130/150",
+      "direction": "0to1",
+      "manifest_ordinal": 266,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/200/80",
+      "direction": "0to1",
+      "manifest_ordinal": 77,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/260/90",
+      "direction": "0to1",
+      "manifest_ordinal": 177,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/130/40",
+      "direction": "0to1",
+      "manifest_ordinal": 277,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/140/60",
+      "direction": "0to1",
+      "manifest_ordinal": 88,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/180/240",
+      "direction": "0to1",
+      "manifest_ordinal": 188,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/10/80",
+      "direction": "0to1",
+      "manifest_ordinal": 288,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1012",
+      "pair_id": "1012/420/70",
+      "direction": "0to1",
+      "manifest_ordinal": 99,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1026",
+      "pair_id": "1026/370/390",
+      "direction": "0to1",
+      "manifest_ordinal": 199,
+      "model": "P4_K8"
+    },
+    {
+      "dataset": "tp",
+      "scene": "1029",
+      "pair_id": "1029/0/40",
+      "direction": "0to1",
+      "manifest_ordinal": 299,
+      "model": "P4_K8"
+    }
+  ],
+  "implementation_tests": {
+    "implementation_started_epoch": 1796364342,
+    "implementation_s": 727.45,
+    "bash_n_s": 0.0028,
+    "bash_n_exit": 0,
+    "help_s": 0.4281,
+    "help_exit": 0,
+    "pytest_s": 0.5266,
+    "pytest_exit": 0
+  },
+  "solve_wall_s": 14.523686890956014,
+  "stop": "all planned methods completed",
+  "partial": null,
+  "actual_pairs": 46,
+  "method_rows": 184,
+  "raw_matches": 207378,
+  "pack_s": 1.1454708920791745,
+  "verify_s": 1.293284747051075,
+  "script_to_report_s": 17.606444597244263
+}

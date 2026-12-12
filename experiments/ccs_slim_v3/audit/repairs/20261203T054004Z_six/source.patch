@@ -1,0 +1,1152 @@
+--- a/experiments/ccs_slim_v3/README.md
++++ b/experiments/ccs_slim_v3/README.md
+@@ -38,7 +38,11 @@
+ 
+ ## 恢复与复算
+ 
+-每次正式更新提交模型、AdamW、余弦时钟、随机状态和已消耗访问数。每个分辨率的 `last.json` 指向一个经 SHA-256 校验的 checkpoint 槽。R1216 从同组 R1024 的最后一次提交继续；每组最后一步为统一提名。训练使用原生 BF16，CUDA grid-sample 反传的数值取决于硬件归约。干净推理采用确定性 FP16 与单线程 OpenCV。
++每次正式更新提交模型、AdamW、余弦时钟、随机状态和已消耗访问数。每个分辨率的 `last.json` 指向一个经 SHA-256 校验的 checkpoint 槽。R1216 从同组 R1024 的最后一次提交继续；每组最后一步为统一提名。训练使用原生 BF16。每次更新按当前分辨率与冻结阶段选择 RRU 激活保存策略。训练进程关闭 TorchScript 的运行时图优化，按 run 保存原生 Triton 的内核选择，并将已用配置写入新 checkpoint。CUDA grid-sample 反传的数值取决于硬件归约。干净推理采用确定性 FP16 与单线程 OpenCV。
++
++同协议基线缓存包含实际加载的历史模型配置与原生后端身份。测速另校验设备、预热、重复数、实际样本及原始计时回执。首次使用新版本需要重评缺少这些身份的旧基线。汇总入口按组和阶段末 checkpoint 核对开发评测与测速。Short 的 B−P4_v2 保留差值与区间，标记为 `REFERENCE_ONLY`。
++
++评测异常时在阶段目录的 `pair_coverage.json` 查看每个预期 pair 的状态与原因。边数超限会记录实际边数、立即停止本次评测并标注未执行的 ID。修复输入后可用原 run 恢复。显存估算超过进程上限会立即报错，共享 GPU 的临时空闲不足会等待。
+ 
+ ```bash
+ PYTHONDONTWRITEBYTECODE=1 ~/miniconda3/envs/slim-bw/bin/python -m experiments.ccs_slim_v3.training.summarize_results experiments/ccs_slim_v3/reports/smoke/v3_smoke_01
+--- a/experiments/ccs_slim_v3/audit/check_step_replay.py
++++ b/experiments/ccs_slim_v3/audit/check_step_replay.py
+@@ -1,5 +1,5 @@
+ """Capture the actual first post-transition commit and compare against the independent real replay."""
+-import hashlib
++import math
+ import json
+ import os
+ from pathlib import Path
+@@ -8,6 +8,58 @@
+ 
+ import torch
+ from experiments.lowtex_pro5000_hr_aug.utils.run_io import sha,read,write
++
++
++# Same-microbatch, single-step BF16 CUDA replay. Max error and relative L2 must both pass.
++REPLAY_LIMITS = {"state": {"max_abs": 2e-5, "relative_l2": 1e-7},
++                 "optimizer": {"max_abs": 5e-4, "relative_l2": 2e-5}}
++
++
++def first_backbone_update(previous, current, other):
++    """First AdamW update can differ by up to twice its LR if a near-zero gradient changes sign."""
++    total = previous["total"]
++    boundary = math.ceil(.15*total)
++    if previous["step"]!=boundary or current["step"]!=other["step"] or current["step"]!=boundary+1:
++        raise ValueError("not the first unfrozen optimizer update")
++    def peak(backbone):
++        return max(float((v.double()-other["model"][k].double()).abs().max())
++                   for k,v in current["model"].items() if k.startswith("core.feature_backbone.")==backbone and v.numel())
++    return dict(total=total,lr=previous["optimizer"]["param_groups"][0]["lr"],
++                backbone_max_abs=peak(True),existing_max_abs=peak(False))
++
++
++def validate_replay(record):
++    fresh = record.get("first_backbone_update")
++    model_limit = REPLAY_LIMITS["state"]["max_abs"]
++    if fresh is not None:
++        lr = fresh["lr"]
++        if (not 0 < lr <= 2e-5 or record["step"]!=math.ceil(.15*fresh["total"])+1
++                or not 0 <= fresh["existing_max_abs"] <= model_limit
++                or not 0 <= fresh["backbone_max_abs"] <= 2*lr+1e-8
++                or max(fresh["existing_max_abs"],fresh["backbone_max_abs"])!=record["state"]["max_abs"]):
++            raise ValueError("first backbone update exceeds its AdamW or existing-parameter bound")
++        model_limit = max(model_limit, 2*lr+1e-8)
++    for name, limits in REPLAY_LIMITS.items():
++        stats = record[name]
++        if not (stats["elements"] > 0 and 0 <= stats["unequal_elements"] <= stats["elements"]):
++            raise ValueError(f"invalid {name} replay counts")
++        for metric, limit in limits.items():
++            if name=="state" and metric=="max_abs":
++                limit = model_limit
++            value = stats[metric]
++            if not math.isfinite(value) or not 0 <= value <= limit:
++                raise ValueError(f"replay {name}.{metric}={value} exceeds [0, {limit}]")
++
++
++def compare_tensors(values):
++    peak=total=norm=0.;unequal=count=0
++    for a,b in values:
++        count+=a.numel()
++        if torch.equal(a,b):norm+=float(a.double().square().sum());continue
++        delta=a.double()-b.double()
++        unequal+=int((a!=b).sum());peak=max(peak,float(delta.abs().max()))
++        total+=float(delta.square().sum());norm+=float(a.double().square().sum())
++    return dict(max_abs=peak,relative_l2=(total/max(norm,1e-30))**.5,unequal_elements=unequal,elements=count)
+ 
+ 
+ def main(folder,reference="rru_saved"):
+@@ -33,21 +85,16 @@
+     rows=[read(d/"updates/000011.json") for d in (source,stage)]
+     for k in ("pair_ids","visit_ids_sha","augmentation_sha","lr","phase"):
+         if rows[0][k]!=rows[1][k]:raise ValueError(f"next committed visit mismatch {k}")
+-    def compare(values):
+-        peak=total=norm=0.;unequal=count=0
+-        for a,b in values:
+-            count+=a.numel()
+-            if torch.equal(a,b):norm+=float(a.double().square().sum());continue
+-            delta=a.double()-b.double()
+-            unequal+=int((a!=b).sum());peak=max(peak,float(delta.abs().max()))
+-            total+=float(delta.square().sum());norm+=float(a.double().square().sum())
+-        return dict(max_abs=peak,relative_l2=(total/max(norm,1e-30))**.5,unequal_elements=unequal,elements=count)
+-    model=compare([(a,y["model"][k]) for k,a in x["model"].items()])
+-    opt=compare([(v,y["optimizer"]["state"][i][k]) for i,st in x["optimizer"]["state"].items() for k,v in st.items() if torch.is_tensor(v)])
++    model=compare_tensors([(a,y["model"][k]) for k,a in x["model"].items()])
++    opt=compare_tensors([(v,y["optimizer"]["state"][i][k]) for i,st in x["optimizer"]["state"].items() for k,v in st.items() if torch.is_tensor(v)])
+     out=dict(step=x["step"],cursor=x["cursor"],lr=rows[0]["lr"],pair_ids=rows[0]["pair_ids"],aug=rows[0]["augmentation_sha"],
+              micro=[r["micro"] for r in rows],loss=[r["loss"] for r in rows],state=model,optimizer=opt,
+              rng_cpu_equal=torch.equal(x["rng"][2],y["rng"][2]),rng_cuda_equal=torch.equal(x["rng"][3],y["rng"][3]),
+              formal_sha=sha(pinned),controlled_sha=diag["sha256"])
++    if reference == "rru_saved_equal_micro":
++        if out["micro"][0] != out["micro"][1] or sha(source/diag["path"]) != diag["sha256"]:
++            raise ValueError("replay microbatch or source checkpoint differs")
++        validate_replay(out)
+     write(scratch/("step11_comparison.json" if reference=="rru_saved" else "step11_equal_micro.json"),out)
+     print(json.dumps(out,ensure_ascii=False))
+ 
+--- a/experiments/ccs_slim_v3/audit/verify_baseline_cache.py
++++ b/experiments/ccs_slim_v3/audit/verify_baseline_cache.py
+@@ -2,7 +2,7 @@
+ import argparse
+ from pathlib import Path
+ from types import SimpleNamespace
+-from experiments.ccs_slim_v2_diag.diag.protocol import digest,read,write,verified
++from experiments.ccs_slim_v2_diag.diag.protocol import digest,read,write,verified,load_cohorts,pair_key
+ from experiments.ccs_slim_v3.evaluation.baselines import unified
+ 
+ 
+@@ -12,7 +12,9 @@
+     rows={d:[dict(scene=s,pair_id=i) for s,i in items] for d,items in base["samples"].items()}
+     root=folder/"cache_acceptance"
+     args=SimpleNamespace(skip_baseline_reval=True)
+-    context=SimpleNamespace(scope=base["cohort"],base=base,cohorts=rows,ck_sha=base["checkpoint"],folder=root/"matching")
++    paths=read(folder/"resolved_config.json")["arguments"]
++    historic=read(Path(paths["v2_report"])/"run.json")
++    context=SimpleNamespace(scope=base["cohort"],base=base,cohorts=rows,ck_sha=base["checkpoint"],run=historic,folder=root/"matching")
+     first=unified(context,args,None)
+     assert all(r["status"] in ("reused","resumed") for r in first.values())
+     again=unified(context,args,None)
+@@ -34,13 +36,24 @@
+         assert all(verified(p,expected) and not verified(p,alternate) for p in samples)
+         speed_checks[name]=dict(matched_samples=len(samples),altered_repeats_rejected=True)
+     for label,override in (("weight",{"weights":"changed"}),("data",{"data":"changed"}),("forward",{"forward":{"precision":"different"}}),
+-                           ("solver",{"solver":"changed"}),("coverage",{"samples":{}}),("device",{"hardware":{"uuid":"different"}}),
++                           ("solver",{"solver":"changed"}),("coverage",{"samples":dict(base["samples"],md=list(reversed(base["samples"]["md"])))}),("device",{"hardware":{"uuid":"different"}}),
+                            ("timing_protocol",{"protocol":dict(base["protocol"],timing="changed")})):
+         context.base=dict(base,**override);context.folder=root/label
+         miss=unified(context,args,None)
+         assert all(r["status"]=="SKIPPED_NO_MATCHING_CACHE" for r in miss.values())
+         results[label]=miss
+-    context.base=dict(base,cohort="full");context.scope="full";context.folder=root/"full_namespace"
++    from copy import deepcopy
++    context.run=deepcopy(historic)
++    context.run["science"]["configs"]["p4_v2"]["router_topk"]=8
++    context.base=base;context.folder=root/"historical_k8"
++    miss=unified(context,args,None)
++    assert all(miss["P4_v2/"+task]["status"]=="SKIPPED_NO_MATCHING_CACHE" for task in ("development","speed"))
++    results["historical_k8"]=miss
++    context.run=historic
++    full,_=load_cohorts(Path(paths["repo_root"]),"full")
++    context.cohorts=full
++    context.base=dict(base,cohort="full",samples={d:list(map(pair_key,v)) for d,v in full.items()})
++    context.scope="full";context.folder=root/"full_namespace"
+     split=unified(context,args,None)
+     assert all(r["status"]=="SKIPPED_NO_MATCHING_CACHE" for r in split.values())
+     results["different_scope"]=split
+--- a/experiments/ccs_slim_v3/audit/verify_delivery.py
++++ b/experiments/ccs_slim_v3/audit/verify_delivery.py
+@@ -98,6 +98,8 @@
+         assert settings["forward"]==base["forward"] and speed["clean"]["n"]==2
+     replay_dir=root/"engineering_replay"
+     real_replay=read(replay_dir/"step11_equal_micro.json")
++    from .check_step_replay import REPLAY_LIMITS, validate_replay
++    validate_replay(real_replay)
+     assert real_replay["step"]==11 and real_replay["cursor"]==176 and real_replay["rng_cpu_equal"] and real_replay["rng_cuda_equal"]
+     assert real_replay["micro"][0]==real_replay["micro"][1]
+     assert len(real_replay["pair_ids"])==16
+@@ -143,7 +145,7 @@
+         formal_exposures=sum(map(len,visits.values())),scope=receipt["coverage"],sealed=receipt["sealed"],preexisting_worktree_preserved=status,
+         protected_metadata_unchanged=protected,protected_write_attribution=external_writes,
+         artifacts=evidence,commands=commands,prior_attempts=allcmd,pytest=testline,
+-        cached_pose_atol_deg=1e-7,independent_ordered_outputs="exact sha256",real_committed_replay=real_replay,
++        cached_pose_atol_deg=1e-7,independent_ordered_outputs="exact sha256",real_committed_replay=real_replay,replay_limits=REPLAY_LIMITS,
+         sealed_access_evidence="whitelisted development and legal training entry paths, ordered pair receipts, no sealed entry invoked")
+     write(root/"software_receipt.json",stage_state)
+     cmdset=[dict(check=x["name"],exit=x["exit"],seconds=round(x["seconds"],2),attempt=x["attempt"]) for x in commands]
+--- a/experiments/ccs_slim_v3/evaluation/baselines.py
++++ b/experiments/ccs_slim_v3/evaluation/baselines.py
+@@ -6,6 +6,7 @@
+ from contextlib import contextmanager
+ from pathlib import Path
+ from types import SimpleNamespace
++from uuid import uuid4
+ 
+ import numpy as np
+ import torch
+@@ -14,8 +15,8 @@
+ from experiments.lowtex_pro5000_hr_aug.training.optimizer import seed_all
+ from ..models.matcher import Matcher
+ from ..training.options import EXP,model_config
+-from ..training.environment import deterministic
+-from .development import benchmark,evaluate,fingerprint,infer,load,valid_pair
++from ..training.environment import deterministic, native_configs
++from .development import benchmark,evaluate,fingerprint,infer,load,valid_pair,timing_settings,timing_valid
+ 
+ 
+ def reset():
+@@ -40,9 +41,17 @@
+     if not (folder/"eval.json").is_file():return False
+     try:
+         e=read(folder/"eval.json")
+-        return e["identity"]==key and all(e["result"][d]["complete"] and e["result"][d]["pairs"]==len(rows)
+-              and all(valid_pair(pair_path(folder,d,r),key) for r in rows) for d,rows in ctx.cohorts.items())
+-    except (KeyError,ValueError,OSError):return False
++        ledger=folder/"pair_coverage.json"
++        if ledger.is_file():
++            state=read(ledger)
++            if state["identity"]!=key or state["status"]!="complete":return False
++        expected={pair_path(folder,d,r) for d,rows in ctx.cohorts.items() for r in rows}
++        return (e["identity"]==key and e["scope"]==ctx.scope
++                and set((folder/"pairs").glob("*.json"))==expected
++                and set(e["result"])==set(ctx.cohorts) and all(e["result"][d]["complete"]
++                and e["result"][d]["pairs"]==len(rows) for d,rows in ctx.cohorts.items())
++                and all(valid_pair(p,key) for p in expected))
++    except (KeyError,TypeError,ValueError,OSError):return False
+ 
+ 
+ def seal_tree(folder,key):
+@@ -54,37 +63,89 @@
+     p=folder/"complete.json"
+     if not verified(p,key):return False
+     files=read(p)["payload"]
+-    return bool(files) and all((folder/k).is_file() and sha(folder/k)==h for k,h in files.items())
++    actual={str(f.relative_to(folder)) for f in folder.rglob("*") if f.is_file() and f!=p}
++    return bool(files) and set(files)==actual and all(sha(folder/k)==h for k,h in files.items())
++
++
++BASELINES = {"P4_v2": "p4_v2", "P3_v1": "P3", "P1": "P1"}
++
++
++def baseline_key(base, label, task, config):
++    original = BASELINES[label]
++    protocol = timing_settings(base) if task == "speed" else base["solver_protocol"]
++    return digest(["unified-v2", base, label, base["checkpoint"][original], config, task, protocol])
++
++
++def preserve_tree(path):
++    # Preserve the old tree for audit; a new identity must start with a clean directory.
++    path.rename(path.with_name(path.name + ".superseded." + uuid4().hex))
+ 
+ 
+ def unified(ctx,a,guard):
+     from experiments.lowtex_pro5000_hr_aug.utils.run_io import lock
+-    paths={}
+-    for label,original in (("P4_v2","p4_v2"),("P3_v1","P3"),("P1","P1")):
+-        jobs=["speed"] if label=="P1" else ["development","speed"]
++    paths = {}
++    configs = native_configs(ctx.run)
++    root = ctx.folder/"eval_baselines_unified"
++    for label, original in BASELINES.items():
++        jobs = ("speed",) if label == "P1" else ("development", "speed")
+         for task in jobs:
+-            key=digest([ctx.base,ctx.ck_sha[original],label,task,ctx.scope,
+-                        [1216,1,"fp16",30,3,100] if task=="speed" and ctx.scope=="full" else task])
+-            shared=EXP/".cache/eval_baselines_unified"/ctx.scope/key
+-            folder=ctx.folder/"eval_baselines_unified"/label/task
++            key = baseline_key(ctx.base, label, task, configs[original])
++            shared = EXP/".cache/eval_baselines_unified"/ctx.scope/key
++            folder = root/label/task
++            name = label+"/"+task
++            entry = dict(identity=key, scope=ctx.scope, path=str(folder))
+             def complete(p):
+-                return tree_valid(p,key) and (eval_valid(p,key,ctx) if task=="development" else (p/"perf.json").is_file())
++                if not tree_valid(p, key):
++                    return False
++                if task == "speed":
++                    return timing_valid(p, key, timing_settings(ctx.base))
++                if not eval_valid(p, key, ctx):
++                    return False
++                record = read(p/"eval.json")
++                return record["label"]==label and record["side"]==1216
++
+             with lock(shared.parent/(key+".lock")):
+-                if complete(folder):
+-                    status="resumed"
+-                elif complete(shared):
+-                    shutil.copytree(shared,folder,dirs_exist_ok=True);status="reused"
++                matches = (configs[original] == ctx.base["native_baselines"]["configs"][original]
++                           and ctx.ck_sha[original] == ctx.base["checkpoint"][original])
++                if matches and complete(folder):
++                    status = "resumed"
++                elif matches and complete(shared):
++                    if folder.exists():
++                        preserve_tree(folder)
++                    shutil.copytree(shared, folder)
++                    status = "reused"
+                 elif a.skip_baseline_reval:
+-                    status="SKIPPED_NO_MATCHING_CACHE"
++                    status = "SKIPPED_NO_MATCHING_CACHE"
+                 else:
+-                    model=native.load_model(ctx,original)
+-                    if task=="development":evaluate(ctx,a,model,label,1216,folder,key,guard)
+-                    else:benchmark(ctx,a,model,label,folder,key,guard)
+-                    del model;reset();seal_tree(folder,key)
+-                    if not complete(folder):raise RuntimeError("incomplete baseline receipts")
+-                    shutil.copytree(folder,shared,dirs_exist_ok=True);status="measured"
+-            paths[label+"/"+task]=dict(status=status,identity=key,scope=ctx.scope,path=str(folder))
+-            write(ctx.folder/"eval_baselines_unified"/"stage.json",paths)
++                    if not matches:
++                        raise ValueError(f"{label} native configuration changed since preflight")
++                    paths[name] = dict(entry, status="running")
++                    write(root/"stage.json", paths)
++                    request = folder/"request.json"
++                    if folder.exists() and (not request.is_file() or read(request).get("identity")!=key or
++                                            (folder/"complete.json").is_file()):
++                        preserve_tree(folder)
++                    write(request, dict(identity=key, model=label, task=task, config=configs[original]))
++                    model = native.load_model(ctx, original)
++                    try:
++                        if task == "development":
++                            evaluate(ctx, a, model, label, 1216, folder, key, guard)
++                        else:
++                            benchmark(ctx, a, model, label, folder, key, guard)
++                    finally:
++                        del model
++                        reset()
++                    seal_tree(folder, key)
++                    if not complete(folder):
++                        raise RuntimeError(f"incomplete baseline receipts: {name}")
++                    staging = shared.with_name(key+".publishing."+uuid4().hex)
++                    shutil.copytree(folder, staging)
++                    if shared.exists():
++                        preserve_tree(shared)
++                    staging.rename(shared)
++                    status = "measured"
++            paths[name] = dict(entry, status=status)
++            write(root/"stage.json",paths)
+     return paths
+ 
+ 
+--- a/experiments/ccs_slim_v3/evaluation/development.py
++++ b/experiments/ccs_slim_v3/evaluation/development.py
+@@ -13,7 +13,9 @@
+ from experiments.ccs_slim_v2_diag.diag.protocol import pair_key,receipt,verified,read,write,digest,sha
+ from experiments.ccs_slim_v2_diag.diag.bench import gpu_state
+ from experiments.ccs_slim_v2_diag.diag.profile_latency import Timeline,instrument,STAGES,summary,benchmark_ids
++from experiments.ccs_slim_v2.models.matcher import EdgeBudgetError
+ from experiments.ccs_slim_v2.evaluation.grid import metrics
++from experiments.lowtex_pro5000_hr_aug.training.runtime import MemoryPressure, is_memory_failure
+ from experiments.lowtex_pro5000_hr_aug.data.texture_adapter import threshold
+ from experiments.lowtex_pro5000_hr_aug.evaluation.datasets import load_record
+ from experiments.lowtex_pro5000_hr_aug.evaluation.eval_hr import upload
+@@ -62,7 +64,8 @@
+ def valid_pair(path,identity):
+     if not verified(path,identity):return False
+     entry=read(path)["payload"]
+-    return all((path.parent/k).is_file() and sha(path.parent/k)==v for k,v in entry["files"].items())
++    return (isinstance(entry,dict) and "row" in entry and path.with_suffix(".npz").name in entry.get("files",{})
++            and all((path.parent/k).is_file() and sha(path.parent/k)==v for k,v in entry["files"].items()))
+ 
+ 
+ @frozen_kernels()
+@@ -130,21 +133,53 @@
+ 
+ def evaluate(ctx,a,model,label,side,directory,identity,guard,domains=("md","tp"),mechanism=False,audit=False):
+     model.eval()
+-    all_rows={};result={};scenes={}
++    result={};scenes={}
++    entries = {(dom, *pair_key(r)): dict(domain=dom, scene=pair_key(r)[0], pair_id=pair_key(r)[1],
++                                         direction="0to1", status="pending")
++               for dom in domains for r in ctx.cohorts[dom]}
++    ledger = directory/"pair_coverage.json"
++
++    def save_coverage(status):
++        write(ledger, dict(identity=identity, label=label, side=side, scope=ctx.scope, status=status,
++                           expected=len(entries), pairs=list(entries.values())))
++
++    save_coverage("running")
++    missing_input = None
+     for dom in domains:
+         cohort=ctx.cohorts[dom]
+         rows=[]
+         for r in tqdm(cohort,desc=f"{label} R{side} {dom}",mininterval=a.tqdm_refresh,leave=False):
++            entry = entries[(dom, *pair_key(r))]
+             try:
+-                rows.append(pair_outputs(ctx,a,model,label,dom,r,side,directory,identity,guard,mechanism,audit))
+-            except (FileNotFoundError,OSError,ValueError) as e:
+-                write(directory/"input_or_implementation_error.json",dict(domain=dom,pair_id=r["pair_id"],error=repr(e),coverage=len(rows)))
++                row = pair_outputs(ctx,a,model,label,dom,r,side,directory,identity,guard,mechanism,audit)
++            except FileNotFoundError as exc:
++                entry.update(status="input_error", reason=str(exc))
++                missing_input = exc
++                save_coverage("incomplete")
++                continue
++            except Exception as exc:
++                if isinstance(exc, EdgeBudgetError):
++                    entry.update(status="edge_budget_exceeded", reason=str(exc), route=exc.record)
++                elif isinstance(exc, MemoryPressure) or is_memory_failure(exc):
++                    entry.update(status="resource_error", reason=str(exc))
++                elif isinstance(exc, OSError):
++                    entry.update(status="io_error", reason=str(exc))
++                else:
++                    entry.update(status="implementation_error", reason=repr(exc))
++                save_coverage("incomplete")
+                 raise
+-        z,scene=aggregate(rows,list(map(pair_key,cohort)),dom)
+-        if not z["complete"]:raise ValueError("incomplete expected cohort")
+-        result[dom]=z; scenes[dom]=scene;all_rows[dom]=rows
++            entry.update(status=row["solver_status"], matches=row["n_matches"])
++            rows.append(row)
++        if len(rows)==len(cohort):
++            z,scene=aggregate(rows,list(map(pair_key,cohort)),dom)
++            if not z["complete"]:raise ValueError("incomplete expected cohort")
++            result[dom]=z; scenes[dom]=scene
++    if missing_input is not None:
++        save_coverage("incomplete")
++        raise FileNotFoundError(f"incomplete development evaluation; per-pair coverage: {ledger}") from missing_input
+     out=dict(identity=identity,label=label,side=side,scope=ctx.scope,result=result,scenes=scenes)
+     write(directory/"eval.json",out)
++    save_coverage("complete")
+     md,tp=result.get("md",{}),result.get("tp",{})
+     print(f"{label} R{side} MD@10={md.get('md_auc10')} TP@10={tp.get('tp_auc10')} "
+           f"1012/1026/1029={[tp.get('tp_'+s+'_auc10') for s in ('1012','1026','1029')]} "
+@@ -153,12 +188,66 @@
+     return out
+ 
+ 
++def eval_signature(base):
++    from experiments.lowtex_pro5000_hr_aug.utils.run_io import digest as checkpoint_digest
++    return checkpoint_digest([base["forward"], base["solver_protocol"], base["samples"], base["hardware"]])
++
++
++def group_eval_key(stage_id, group, side, checkpoint_sha, scope, signature):
++    from experiments.lowtex_pro5000_hr_aug.utils.run_io import digest as checkpoint_digest
++    return checkpoint_digest([stage_id, group, side, checkpoint_sha, scope, signature])
++
++
++def timing_settings(base):
++    scope = base["cohort"]
++    warm, repeats = (1, 1) if scope == "smoke" else (30, 3)
++    ids = [list(pair) for pair in benchmark_ids(base["samples"]["md"], scope)]
++    return dict(warm=warm, repeats=repeats, ids=ids, fp16=True, batch=1, res=1216,
++                gpu=base["hardware"], forward=base["forward"],
++                sync="GPU input ready to matcher output synchronized", stages=list(STAGES))
++
++
++def timing_valid(folder, identity, settings):
++    path = folder/"perf.json"
++    if not path.is_file():
++        return False
++    try:
++        perf = read(path)
++        key = digest([identity, settings])
++        if perf["identity"] != key or perf["settings"] != settings:
++            return False
++        ids = {(digest([scene, pair, j])+".json"): (str(pair), j)
++               for scene, pair in settings["ids"] for j in range(settings["repeats"])}
++        for mode in ("clean", "profile"):
++            samples = {p.name: p for p in (folder/mode).glob("*.json")}
++            if set(samples) != set(ids) or perf[mode]["n"] != len(ids):
++                return False
++            measured = []
++            for name in ids:  # Same manifest/repeat order as the original CUDA measurements.
++                path = samples[name]
++                if not verified(path, key):
++                    return False
++                row = read(path)["payload"]
++                if (str(row["pair_id"]), row["repeat"]) != ids[name]:
++                    return False
++                measured.append(row)
++            times = [r["ms"] for r in measured]
++            expected = dict(median_ms=float(np.median(times)), p95_ms=float(np.percentile(times,95)),
++                            peak_allocated=max(r["allocated"] for r in measured),
++                            peak_reserved=max(r["reserved"] for r in measured),
++                            segments=summary(measured) if mode=="profile" else {})
++            if any(perf[mode][k]!=v for k,v in expected.items()):
++                return False
++        return True
++    except (KeyError, TypeError, OSError, ValueError):
++        return False
++
++
+ @frozen_kernels()
+ def benchmark(ctx,a,model,label,directory,identity,guard):
+     rows=benchmark_ids(ctx.cohorts["md"],ctx.scope)
+-    warm,repeats=(1,1) if ctx.scope=="smoke" else (30,3)
+-    settings=dict(warm=warm,repeats=repeats,ids=list(map(pair_key,rows)),fp16=True,batch=1,res=1216,
+-                  gpu=ctx.base["hardware"],forward=ctx.base["forward"],sync="GPU input ready to matcher output synchronized",stages=list(STAGES))
++    settings=timing_settings(ctx.base)
++    warm,repeats=settings["warm"],settings["repeats"]
+     key=digest([identity,settings])
+     model.eval()
+     result={}
+--- a/experiments/ccs_slim_v3/evaluation/kernel_registry.py
++++ b/experiments/ccs_slim_v3/evaluation/kernel_registry.py
+@@ -4,7 +4,8 @@
+ from functools import lru_cache
+ from pathlib import Path
+ 
+-from experiments.ccs_slim_v2_diag.diag.protocol import read
++from experiments.ccs_slim_v2_diag.diag.protocol import read, write
++from experiments.lowtex_pro5000_hr_aug.utils.run_io import lock
+ 
+ REGISTRY=Path(__file__).resolve().parents[1]/"configs/fp16_kernels.json"
+ 
+@@ -19,6 +20,56 @@
+                 key=obj.base_fn.__module__+"."+obj.base_fn.__name__
+                 found[key]=obj
+     return found
++
++
++class TrainingChoiceCache(dict):
++    """Record a native BF16 selection at first use, including backward kernels."""
++    def __init__(self, name, tuner, state, path):
++        super().__init__()
++        self.name, self.tuner, self.state, self.path = name, tuner, state, path
++
++    def restore(self, key, config):
++        choice = next((c for c in self.tuner.configs if c.all_kwargs()==config), None)
++        if choice is None or (key in self and self[key].all_kwargs()!=config):
++            raise ValueError(f"incompatible BF16 Triton choice: {self.name} {key}")
++        if key not in self:
++            dict.__setitem__(self,key,choice)
++            self.state["kernels"].setdefault(self.name,[]).append(dict(key=list(key),config=config))
++
++    def __setitem__(self, key, choice):
++        self.restore(key,choice.all_kwargs())
++        write(self.path,self.state)
++
++
++@contextmanager
++def training_kernels(path, lineage, saved=None):
++    import torch, triton
++    device = torch.cuda.get_device_properties(0)
++    runtime = dict(lineage=lineage, gpu=str(device.uuid), capability=list(torch.cuda.get_device_capability()),
++                   torch=str(torch.__version__), triton=triton.__version__)
++    state = dict(runtime=runtime,kernels={})
++    available = tuners()
++    if not available:
++        raise ValueError("no loaded native training tuners")
++    tables = {name:TrainingChoiceCache(name,tuner,state,path) for name,tuner in available.items()}
++    with lock(path.with_suffix(".lock")):
++        for source in (read(path) if path.is_file() else None, saved):
++            if source is None:
++                continue
++            if source["runtime"]!=runtime or not set(source["kernels"])<=set(tables):
++                raise ValueError("BF16 replay runtime or kernel set differs from this worker")
++            for name, rows in source["kernels"].items():
++                for row in rows:
++                    tables[name].restore(tuple(row["key"]),row["config"])
++        previous = {name:tuner.cache for name,tuner in available.items()}
++        try:
++            for name,tuner in available.items():
++                tuner.cache = tables[name]
++            write(path,state)
++            yield state
++        finally:
++            for name,tuner in available.items():
++                tuner.cache = previous[name]
+ 
+ 
+ class RegisteredCache(dict):
+--- /dev/null
++++ b/experiments/ccs_slim_v3/tests/test_engineering_contracts.py
+@@ -0,0 +1,100 @@
++from types import SimpleNamespace
++
++import pytest
++
++from experiments.ccs_slim_v2.models.matcher import EdgeBudgetError
++from experiments.ccs_slim_v2_diag.diag.protocol import read
++from experiments.ccs_slim_v3.audit.check_step_replay import validate_replay
++from experiments.ccs_slim_v3.evaluation import development
++from experiments.ccs_slim_v3.evaluation.baselines import baseline_key
++from experiments.ccs_slim_v3.training import vram_probe
++
++
++def test_baseline_keys_bind_historical_config_and_timing():
++    base = dict(cohort="smoke", checkpoint={"p4_v2": "weights"}, samples={"md": [["s","a"],["s","b"]]},
++                hardware={"uuid":"gpu"}, forward={"precision":"fp16"}, solver_protocol=[66,.5])
++    for task in ("development", "speed"):
++        def key(protocol, k):
++            return baseline_key(protocol, "P4_v2", task, {"router_topk":k})
++        original = key(base, 16)
++        assert original != key(base, 8)
++        assert original != key(dict(base, solver_protocol=[65,.5]), 16)
++        assert original != key(dict(base, samples={"md":[["s","a"]]}), 16)
++        assert original != key(dict(base, hardware={"uuid":"other"}), 16)
++
++
++def test_impossible_cap_and_temporary_shared_pressure(monkeypatch):
++    sleeps = []
++    free = iter([14.,70.])
++    monkeypatch.setattr(vram_probe, "free_gib", lambda: next(free))
++    monkeypatch.setattr(vram_probe.time, "sleep", sleeps.append)
++    with pytest.raises(ValueError, match="cannot fit"):
++        vram_probe.wait_for_capacity(7.9, 4.)
++    with pytest.raises(ValueError, match="cannot fit"):
++        vram_probe.wait_for_capacity(40.1, 44.)
++    assert not sleeps
++    vram_probe.wait_for_capacity(8.,44.)
++    assert sleeps == [30]
++
++
++def test_replay_rejects_each_invalid_metric():
++    stats = dict(max_abs=0., relative_l2=0., elements=12, unequal_elements=0)
++    valid = dict(state=stats, optimizer=stats)
++    validate_replay(valid)
++    for part in valid:
++        for metric in ("max_abs", "relative_l2"):
++            for value in (1., float("nan"), float("inf")):
++                with pytest.raises(ValueError, match=metric):
++                    validate_replay(dict(valid, **{part:dict(stats, **{metric:value})}))
++
++
++def test_first_adamw_step_does_not_relax_other_parameters():
++    stats=dict(max_abs=0.,relative_l2=0.,elements=10,unequal_elements=0)
++    boundary=dict(total=20,lr=1.9e-5,backbone_max_abs=3.7e-5,existing_max_abs=1e-7)
++    record=dict(step=4,state=dict(stats,max_abs=3.7e-5),optimizer=stats,first_backbone_update=boundary)
++    validate_replay(record)
++    for bad in (dict(existing_max_abs=3e-5),dict(backbone_max_abs=.01),dict(lr=1),dict(total=2000)):
++        with pytest.raises(ValueError):
++            validate_replay(dict(record,first_backbone_update=dict(boundary,**bad)))
++    with pytest.raises(ValueError):
++        validate_replay(dict(record,optimizer=dict(stats,relative_l2=.001)))
++
++
++@pytest.mark.parametrize("fault", ["edge_budget","missing","runtime"])
++def test_development_error_coverage_and_retry(tmp_path, monkeypatch, fault):
++    ids = ["first", "second", "third"]
++    ctx = SimpleNamespace(cohorts={"md":[dict(scene="s",pair_id=i) for i in ids]},scope="smoke")
++    args, model = SimpleNamespace(tqdm_refresh=60), SimpleNamespace(eval=lambda:None)
++    visited=[]
++    def pair(ctx,a,model,label,domain,r,*rest):
++        pair_id = r["pair_id"]
++        visited.append(pair_id)
++        if pair_id=="second":
++            if fault=="edge_budget":
++                raise EdgeBudgetError(pair_id, 25_000_000, 24_000_001, 24_000_000)
++            if fault=="missing":
++                raise FileNotFoundError("missing image")
++            if fault=="runtime":
++                raise RuntimeError("controlled implementation fault")
++        return dict(scene_id="s",pair_id=pair_id,n_matches=0,pose_error=None,solver_status="insufficient_matches")
++    monkeypatch.setattr(development,"pair_outputs",pair)
++    def evaluate():
++        return development.evaluate(ctx,args,model,"A",1216,tmp_path,"eval-key",None,domains=("md",))
++    with pytest.raises((RuntimeError,OSError)):
++        evaluate()
++    record=read(tmp_path/"pair_coverage.json")
++    assert record["status"]=="incomplete" and record["expected"]==len(ids)
++    assert [r["pair_id"] for r in record["pairs"]]==ids
++    statuses=[r["status"] for r in record["pairs"]]
++    if fault=="missing":
++        assert visited==ids and statuses==["insufficient_matches","input_error","insufficient_matches"]
++    else:
++        expected="edge_budget_exceeded" if fault=="edge_budget" else "implementation_error"
++        assert visited==ids[:2] and statuses==["insufficient_matches",expected,"pending"]
++        if fault=="edge_budget":
++            assert record["pairs"][1]["route"]["deduplicated_edges"]==24_000_001
++    assert not (tmp_path/"eval.json").exists()
++    fault=None
++    result=evaluate()
++    assert result["result"]["md"]["complete"] and result["result"]["md"]["failures"]==len(ids)
++    assert read(tmp_path/"pair_coverage.json")["status"]=="complete"
+--- a/experiments/ccs_slim_v3/training/environment.py
++++ b/experiments/ccs_slim_v3/training/environment.py
+@@ -29,6 +29,36 @@
+         h.update(k.encode())
+         h.update(v.detach().contiguous().cpu().numpy().tobytes())
+     return h.hexdigest()
++
++
++def native_configs(run):
++    from experiments.lowtex_pro5000_hr_aug.utils.run_io import config as legacy_config
++    return {"p4_v2": dict(run["science"]["configs"]["p4_v2"]),
++            "P3": legacy_config("P3"), "P1": legacy_config("P1")}
++
++
++def native_baselines(run):
++    from importlib import metadata, util
++    from ..evaluation.kernel_registry import REGISTRY
++
++    # The historical YAML and the installed Mamba/CUDA code are outside the v3 source manifest.
++    kernels = read(REGISTRY)["kernels"]
++    modules = {name.rsplit(".", 1)[0] for name in kernels}
++    modules.update(("causal_conv1d_cuda", "selective_scan_cuda", "torch._C", "triton._C.libtriton"))
++    files = {}
++    for name in sorted(modules):
++        spec = util.find_spec(name)
++        if spec is None or not spec.origin:
++            raise ValueError(f"unresolved native forward module: {name}")
++        files[name] = sha(spec.origin)
++    for name in ("selective_scan_cuda_oflex", "selective_scan_cuda_core"):
++        spec = util.find_spec(name)
++        files[name] = sha(spec.origin) if spec and spec.origin else None
++    lib = Path(torch.__file__).parent/"lib"
++    for name in ("libtorch_cuda.so", "libtorch_cpu.so", "libc10_cuda.so"):
++        files[name] = sha(lib/name)
++    packages = {p: metadata.version(p) for p in ("torch", "triton", "causal-conv1d", "mamba-ssm")}
++    return dict(configs=native_configs(run), binaries_and_kernels=files, packages=packages)
+ 
+ 
+ def context(a, folder):
+@@ -90,6 +120,7 @@
+               solver_protocol=[66,.5,.99999,1,"original_pixel","scene_equal",hardware["opencv_binary"]],
+               code=code,upstream=upstream,hardware=hardware,
+               protocol={f:sha(EXP/f) for f in ("protocol_frozen.md","configs/gate.yaml","protocol_addendum.md","configs/unified.yaml")})
++    base["native_baselines"] = native_baselines(state)
+     base["forward"]["fp16_kernel_sha"]=sha(EXP/"configs/fp16_kernels.json")
+     ident=dict(base=base,mode=a.mode,groups={m:model_config(a,m) for m in a.models},updates=BUDGET[a.mode],old_1029=oldsha,
+                visits=sha(visit),tables=sha(cache/"tables.json"),train_pool=sha(a.repo_root/"experiments/lowtex_pro5000_hr_aug/manifests/train_pool.json"),
+@@ -109,8 +140,13 @@
+             edited={k:dict(before=old.get(k),after=code.get(k)) for k in set(old)|set(code) if old.get(k)!=code.get(k)}
+             permitted={"experiments/ccs_slim_v3/training/"+name for name in ("worker.py","train_v3.py","environment.py")}
+             permitted.update("experiments/ccs_slim_v3/evaluation/"+name for name in ("development.py","kernel_registry.py"))
++            permitted.update({"experiments/ccs_slim_v3/evaluation/baselines.py",
++                              "experiments/ccs_slim_v3/training/vram_probe.py"})
+             projection=copy.deepcopy(ident)
+             projection["base"]["code"]=old
++            if "native_baselines" not in original["details"]["base"]:
++                if digest(projection["base"].pop("native_baselines")) != repair.get("native_baselines_sha"):
++                    raise ValueError("unregistered native baseline configuration or runtime")
+             if "fp16_kernel_sha" not in original["details"]["base"]["forward"]:
+                 if projection["base"]["forward"].pop("fp16_kernel_sha")!=repair.get("fp16_kernel_sha"):
+                     raise ValueError("unregistered inference calibration")
+--- a/experiments/ccs_slim_v3/training/summarize_results.py
++++ b/experiments/ccs_slim_v3/training/summarize_results.py
+@@ -9,7 +9,8 @@
+ import numpy as np
+ from experiments.ccs_slim_v2_diag.diag.protocol import csvfile,digest,read,verified,write,sha
+ from ..evaluation.comparisons import COMPARISONS,order_controls,migrations,interval
+-from ..evaluation.development import valid_pair
++from ..evaluation.development import eval_signature, group_eval_key, timing_settings, timing_valid, valid_pair
++from experiments.lowtex_pro5000_hr_aug.utils.run_io import digest as checkpoint_digest
+ from .options import EXP,BUDGET
+ 
+ 
+@@ -42,6 +43,12 @@
+         rows[key]=r,p
+     want={(d,s,i,"0to1") for d,items in expected.items() for s,i in items}
+     if set(rows)!=want:raise ValueError(f"coverage mismatch {label}: {len(rows)}/{len(want)}")
++    from experiments.ccs_slim_v2_diag.diag.metrics import aggregate
++    for domain, items in expected.items():
++        ordered = [rows[(domain,s,i,"0to1")][0] for s,i in items]
++        metrics, scenes = aggregate(ordered, list(map(tuple,items)), domain)
++        if metrics!=record["result"].get(domain) or scenes!=record["scenes"].get(domain):
++            raise ValueError(f"evaluation summary differs from verified pairs: {path}")
+     out=dict(model=label,eval_identity=record["identity"],scope=record["scope"],res=record["side"])
+     for d,z in record["result"].items():
+         for key,val in z.items():
+@@ -75,26 +82,59 @@
+ def baseline_stage(folder,entry,task,base):
+     if not entry or entry["status"] not in ("measured","reused","resumed"):
+         return False
+-    from ..evaluation.baselines import tree_valid
+-    from experiments.ccs_slim_v2_diag.diag.profile_latency import benchmark_ids,STAGES
+-    scope=base["cohort"]
+-    if entry["scope"]!=scope or not tree_valid(folder,entry["identity"]):
+-        raise ValueError(f"incomplete or out-of-scope baseline receipt {folder}")
++    from ..evaluation.baselines import BASELINES, baseline_key, tree_valid
++    if "native_baselines" not in base:
++        return False  # Legacy runs cannot establish same-protocol baseline identity.
++    name = folder.parent.name
++    key = baseline_key(base, name, task, base["native_baselines"]["configs"][BASELINES[name]])
++    if entry["identity"] != key or entry["scope"] != base["cohort"] or not tree_valid(folder,key):
++        raise ValueError(f"baseline identity, file integrity or scope mismatch: {folder}")
+     if task=="development":
+         details=read(folder/"eval.json")
+-        if details["scope"]!=scope or details["identity"]!=entry["identity"]:
++        if (details["scope"],details["identity"],details["label"],details["side"])!=(base["cohort"],key,name,1216):
+             raise ValueError(f"baseline evaluation identity mismatch {folder}")
+-    else:
+-        details=read(folder/"perf.json");settings=details["settings"]
+-        warm,repeats=(1,1) if scope=="smoke" else (30,3)
+-        protocol=dict(warm=warm,repeats=repeats,ids=benchmark_ids(base["samples"]["md"],scope),
+-                      fp16=True,batch=1,res=1216,gpu=base["hardware"],forward=base["forward"],
+-                      sync="GPU input ready to matcher output synchronized",stages=list(STAGES))
+-        n=len(protocol["ids"])*repeats
+-        if (settings!=protocol or details["identity"]!=digest([entry["identity"],protocol])
+-                or any(details[k]["n"]!=n for k in ("clean","profile"))):
+-            raise ValueError(f"baseline device, timing protocol or sample mismatch {folder}")
++    elif not timing_valid(folder, key, timing_settings(base)):
++        raise ValueError(f"baseline device, timing protocol or sample mismatch {folder}")
+     return True
++
++
++def group_evidence(stage, group, cfg, lineage, base):
++    """Bind every metric used for the current model to its committed R1216 weights."""
++    pointer = stage/"last.json"
++    dev, perf = stage/"dev", stage/"speed/perf.json"
++    if not pointer.exists():
++        if (dev/"eval.json").exists() or perf.exists():
++            raise ValueError(f"evaluation or timing has no committed checkpoint: {stage}")
++        return None, {}, {}
++    last = read(pointer)
++    stage_id = checkpoint_digest([lineage, cfg, group])
++    if last["identity"]!=stage_id or sha(stage/last["path"])!=last["sha256"]:
++        raise ValueError(f"checkpoint group or digest mismatch: {stage}")
++    dev_id = group_eval_key(stage_id,group,1216,last["sha256"],base["cohort"],eval_signature(base))
++    marker = stage/"stage.json"
++    if marker.is_file():
++        done = read(marker)
++        if (done["identity"],done["result"]["dev"],done["result"]["checkpoint"])!=(stage_id,dev_id,last):
++            raise ValueError(f"stage receipt is for a different group or checkpoint: {stage}")
++    coverage = {}
++    ledger = dev/"pair_coverage.json"
++    if ledger.is_file():
++        record = read(ledger)
++        if (record["identity"],record["label"],record["scope"],record["side"])!=(dev_id,group,base["cohort"],1216):
++            raise ValueError(f"coverage identity mismatch: {stage}")
++        coverage = {(r["domain"],r["scene"],r["pair_id"],r["direction"]):r for r in record["pairs"]}
++        expected = {(d,s,i,"0to1") for d,pairs in base["samples"].items() for s,i in pairs}
++        if set(coverage)!=expected or len(coverage)!=len(record["pairs"]):
++            raise ValueError(f"coverage IDs mismatch: {stage}")
++    evaluation = None
++    if (dev/"eval.json").is_file() and (not coverage or record["status"]=="complete"):
++        ev = read(dev/"eval.json")
++        if (ev["identity"],ev["label"],ev["side"],ev["scope"])!=(dev_id,group,1216,base["cohort"]):
++            raise ValueError(f"evaluation belongs to a different group or checkpoint: {stage}")
++        evaluation = eval_data(dev, group, base["samples"])
++    if perf.exists() and not timing_valid(perf.parent,checkpoint_digest([stage_id,last["sha256"]]),timing_settings(base)):
++        raise ValueError(f"timing belongs to a different group, checkpoint or device: {stage}")
++    return evaluation, speed(perf), coverage
+ 
+ 
+ def entropy_summary(root):
+@@ -197,12 +237,23 @@
+         prior,_=eval_data(old_eval,"P4_v2_before_kernel_freeze",expected)
+         prior.update(origin="superseded_smoke_forward",scope="archived_smoke",missing_reason="pre-registry Triton tuning drift across processes")
+         rows.append(prior)
+-    sets={};current={};texture=[];routing=[]
++    if checkpoint_digest(ident["details"])!=ident["identity"] or checkpoint_digest(active["details"])!=active["identity"]:
++        raise ValueError("run identity checksum mismatch")
++    if cfg["groups"]!=active["details"]["groups"] or (active is not ident and active["checkpoint_lineage"]!=ident["identity"]):
++        raise ValueError("resolved model configuration or checkpoint lineage mismatch")
++    sets={};current={};texture=[];routing=[];pair_status={}
+     unified=read(root/"eval_baselines_unified/stage.json") if (root/"eval_baselines_unified/stage.json").exists() else {}
+     for name in ("P4_v2","P3_v1","P1"):
+         folder=root/"eval_baselines_unified"/name
+         measured=dict(model=name,origin="same_machine_baseline",scope=scope,checkpoint_sha=base["checkpoint"][{"P4_v2":"p4_v2","P3_v1":"P3","P1":"P1"}[name]])
+-        if baseline_stage(folder/"development",unified.get(name+"/development"),"development",base):
++        entry = unified.get(name+"/development", {})
++        ledger = folder/"development/pair_coverage.json"
++        if ledger.is_file() and entry.get("status") in ("running","measured","resumed","reused"):
++            coverage_record = read(ledger)
++            if coverage_record["identity"]==entry["identity"]:
++                pair_status[name] = {(r["domain"],r["scene"],r["pair_id"],r["direction"]):r for r in coverage_record["pairs"]}
++                measured["over_budget_pairs"] = sum(r["status"]=="edge_budget_exceeded" for r in coverage_record["pairs"])
++        if baseline_stage(folder/"development",entry,"development",base):
+             z,sets[name]=eval_data(folder/"development",name,expected);measured.update(z)
+         elif name!="P1":measured["missing_reason"]="unified baseline unavailable"
+         if baseline_stage(folder/"speed",unified.get(name+"/speed"),"speed",base):measured.update(speed(folder/"speed/perf.json"))
+@@ -214,9 +265,12 @@
+     for group in args["models"]:
+         d=root/"groups"/group
+         z,stats,rt=train_data(root,group,BUDGET[mode]);texture.extend(stats);routing.extend(rt)
+-        if (d/"R1216/dev/eval.json").exists():
+-            ev,sets[group]=eval_data(d/"R1216/dev",group,expected);z.update(ev)
+-        z.update(speed(d/"R1216/speed/perf.json"));z.update(model=group,origin="current_training",scope=scope)
++        evaluation, timing, pair_status[group] = group_evidence(d/"R1216",group,cfg["groups"][group],ident["identity"],base)
++        if evaluation is not None:
++            ev,sets[group]=evaluation;z.update(ev)
++        if pair_status[group]:
++            z["over_budget_pairs"]=sum(r["status"]=="edge_budget_exceeded" for r in pair_status[group].values())
++        z.update(timing);z.update(model=group,origin="current_training",scope=scope)
+         rows.append(z);current[group]=z
+     ledgers=[current[g] for g in args["models"] if current[g].get("exposures")==sum(BUDGET[mode])*16]
+     if len({r["initial_sha"] for r in ledgers})>1 or len({r["visit_order_sha"] for r in ledgers})>1:
+@@ -295,12 +349,14 @@
+     for label,folder in [(g,root/"groups"/g/"R1216/dev") for g in args["models"]]+[(g,root/"eval_baselines_unified"/g/"development") for g in ("P4_v2","P3_v1")]:
+         for domain,items in expected.items():
+             for scene,uid in items:
+-                p=folder/"pairs"/(digest([domain,scene,uid,"0to1"])+".json")
+-                registered=label not in ("P4_v2","P3_v1") or label in sets
+-                row=read(p)["payload"]["row"] if registered and p.is_file() else {}
++                key=(domain,scene,uid,"0to1")
++                observed=pair_status.get(label,{}).get(key,{})
++                if key in sets.get(label,{}):
++                    row=sets[label][key][0]
++                    observed=dict(status=row["solver_status"],matches=row["n_matches"])
+                 coverage.append(dict(model=label,domain=domain,scene=scene,pair_id=uid,direction="0to1",
+-                    status=row.get("solver_status","missing"),matches=row.get("n_matches"),
+-                    reason=None if row else "pair receipt unavailable" if registered else "matching baseline stage unavailable"))
++                    status=observed.get("status","missing"),matches=observed.get("matches"),
++                    reason=observed.get("reason") if observed else "matching pair receipt unavailable"))
+     csvfile(root/"coverage_status.csv",coverage)
+     diffs=[];cis={}
+     for new,old in COMPARISONS:
+@@ -322,8 +378,11 @@
+             else:
+                 ci=interval(sets[new],sets[old]);cis[z["comparison"]]=ci
+                 z.update(ci_low=ci["low"],ci_high=ci["high"])
+-                passed=z["tp_auc10_delta"]>0 and z["md_auc10_delta"]>=-.5
+-                z["method_decision"]=("CANDIDATE_UNCERTAIN" if ci["low"]<=0 else "CANDIDATE") if passed else "NO_GO"
++                if old == "P4_v2":
++                    z["method_decision"] = "REFERENCE_ONLY"
++                else:
++                    passed=z["tp_auc10_delta"]>0 and z["md_auc10_delta"]>=-.5
++                    z["method_decision"]=("CANDIDATE_UNCERTAIN" if ci["low"]<=0 else "CANDIDATE") if passed else "NO_GO"
+         diffs.append(z)
+     csvfile(root/"contrasts.csv",diffs);write(root/"paired_intervals.json",cis)
+     equivalents=[]
+--- a/experiments/ccs_slim_v3/training/train_v3.py
++++ b/experiments/ccs_slim_v3/training/train_v3.py
+@@ -44,8 +44,8 @@
+     history=root/"trials.json"
+     prior=read(history) if history.exists() else {}
+     for micro in (2,4,8,16):
+-        protocol="probe_head_e2e_adam_validation" if job["side"]==1024 else "probe_head_e2e_adam_validation_rru_saved"
+-        key=digest([job["identity"],job["cfg"],job["side"],micro,protocol])
++        protocol="probe_head_e2e_adam_validation_rru_by_phase_v2"
++        key=digest([job["identity"],job["cfg"],job["side"],micro,protocol,a.vram_cap_gib,job["runtime_revision"]])
+         if str(micro) in prior and prior[str(micro)].get("key")==key and prior[str(micro)]["status"]=="PASS":
+             row=prior[str(micro)]
+         else:
+@@ -65,6 +65,15 @@
+     valid=sorted((r for r in trials if r["status"]=="PASS"),key=lambda r:-r["pairs_s"])
+     if valid:
+         write(root/"selected.json",dict(selected=valid[0]["micro"],eligible=[r["micro"] for r in valid],trials=str(history)))
++    else:
++        def retryable(trial):
++            memory = trial.get("memory") or {}
++            return (trial["status"]!="UNSUPPORTED_LAUNCH"
++                    and admission(float("inf"),0.,trial["expected"],a.vram_cap_gib,1.)
++                    and (memory.get("peak_reserved_gib") or memory.get("reserved_gib") or 0.)<=40.
++                    and (memory.get("peak_process_gib") or 0.)<=a.vram_cap_gib)
++        if not any(retryable(t) for t in trials):
++            raise ValueError(f"no supported microbatch can fit the configured cap {a.vram_cap_gib:g} GiB; see {history}")
+     return valid
+ 
+ 
+@@ -73,15 +82,15 @@
+     from .worker import recover
+     from .vram_probe import admission,estimate,free_gib,wait_for_capacity
+     from ..evaluation.baselines import reset
+-    from ..evaluation.development import benchmark
++    from ..evaluation.development import benchmark, eval_signature, group_eval_key
+     from ..models.matcher import Matcher
+     from .vram_probe import Guard
+     stage=ctx.folder/"groups"/group/f"R{side}"
+     cfg=model_config(a,group)
+     identity=digest([ctx.identity,cfg,group])
+-    eval_signature=digest([ctx.base["forward"],ctx.base["solver_protocol"],ctx.base["samples"],ctx.base["hardware"]])
++    signature=eval_signature(ctx.base)
+     job=dict(identity=identity,args=json_args(a),cfg=cfg,side=side,stage=str(stage),report=str(ctx.folder),start=start,end=end,
+-             total=total,cache=str(ctx.cache),cap=a.vram_cap_gib,trial=False,runtime_revision=sha(EXP/"training/worker.py"),eval_signature=eval_signature)
++             total=total,cache=str(ctx.cache),cap=a.vram_cap_gib,trial=False,kernel_lineage=ctx.identity,runtime_revision=sha(EXP/"training/worker.py"),eval_signature=signature)
+     stage.mkdir(parents=True,exist_ok=True)
+     success=stage/"stage.json";wall_start=time.monotonic();history=stage/"wall.json"
+     prior_wall=read(history)["seconds"] if history.exists() else 0.
+@@ -92,7 +101,7 @@
+         if saved["step"]!=end:raise ValueError("completed step mismatch")
+         del saved
+         from ..evaluation.baselines import eval_valid
+-        full_eval_id=digest([identity,group,side,read(stage/"last.json")["sha256"],ctx.scope,eval_signature])
++        full_eval_id=group_eval_key(identity,group,side,read(stage/"last.json")["sha256"],ctx.scope,signature)
+         if record["result"]["dev"]!=full_eval_id or not eval_valid(stage/"dev",full_eval_id,ctx):success_valid=False
+         else:success_valid=True
+     else:success_valid=False
+@@ -127,6 +136,9 @@
+ 
+ def main(argv=None):
+     a=options(argv)
++    from .vram_probe import estimate, require_possible
++    for side in (1024, 1216):
++        require_possible(estimate(a, side, 2), a.vram_cap_gib)
+     if a.check_config:
+         print(json.dumps(dict(mode=a.mode,models=a.models,updates=BUDGET[a.mode],exposures=sum(BUDGET[a.mode])*16,
+                               configs={g:model_config(a,g) for g in a.models},sealed="NOT_RUN"),default=str));return
+--- a/experiments/ccs_slim_v3/training/vram_probe.py
++++ b/experiments/ccs_slim_v3/training/vram_probe.py
+@@ -47,7 +47,15 @@
+         self.check()
+ 
+ 
++def require_possible(expected, cap):
++    # A new process reserves approximately 1 GiB outside the allocator.
++    if not admission(float("inf"), 0., expected, cap, 1.):
++        raise ValueError(f"GPU request cannot fit: allocator estimate {expected:.3f} GiB, "
++                         f"allocator limit 40 GiB, process overhead 1 GiB, process cap {cap:g} GiB")
++
++
+ def wait_for_capacity(expected,cap):
+-    while not admission(free_gib(),0.,expected+1.,cap,0.):
++    require_possible(expected, cap)
++    while not admission(free_gib() - 1., 0., expected, cap, 1.):
+         print(f"Waiting for shared GPU headroom, expected allocator {expected:.2f} GiB",flush=True)
+         time.sleep(30)
+--- a/experiments/ccs_slim_v3/training/worker.py
++++ b/experiments/ccs_slim_v3/training/worker.py
+@@ -22,7 +22,8 @@
+ from experiments.lowtex_pro5000_hr_aug.utils.run_io import write,read,sha,append,digest,atomic_path
+ from ..models.matcher import Matcher
+ from ..data.texture_dropout import Visits,lt_counts
+-from ..evaluation.development import evaluate,load,infer
++from ..evaluation.development import evaluate,load,infer,group_eval_key
++from ..evaluation.kernel_registry import training_kernels
+ from .environment import deterministic,state_digest
+ from .vram_probe import Guard
+ 
+@@ -82,6 +83,7 @@
+     ctx=SimpleNamespace(cohorts=cohorts,allowed={d:set(map(pair_key,v)) for d,v in cohorts.items()},
+                         data_root=a.data_root,texturepoor_root=a.texturepoor_root,scope=scope)
+     step=cursor=0
++    saved_kernels=None
+     if not trial:
+         pointer=stage/"last.json"
+         if not pointer.is_file() and job["start"]:pointer=stage.parent/"R1024/last.json"
+@@ -91,9 +93,9 @@
+             if data["config"]!=digest(cfg) or data["total"]!=total or not job["start"]<=step<=end:
+                 raise ValueError("incompatible committed stage")
+             model.load_state_dict(data["model"]);opt.load_state_dict(data["optimizer"]);scheduler.load_state_dict(data["scheduler"])
++            saved_kernels=data.get("training_kernels")
+             restore_rng(data["rng"]);del data
+     cal=threshold(a.v2_report/"calibration",side)
+-    model.save_rru_activations = side == 1216 or (not trial and step >= math.ceil(.15*total))
+     cache=Path(job["cache"])
+     expected=job["expected"]
+     sample_stop=(end-step)*16+cursor
+@@ -101,64 +103,74 @@
+     sampler=loader(dataset,micro,cfg) if len(dataset) else None
+     it=iter(sampler) if sampler else None
+     phases=[]
+-    torch.use_deterministic_algorithms(False)  # Native fine-window grid_sample backward on CUDA.
++    # Native CUDA grid_sample backward uses atomic additions. Pin cuDNN's algorithm independently.
++    torch.use_deterministic_algorithms(False)
++    previous_cudnn = torch.backends.cudnn.deterministic
++    torch.backends.cudnn.deterministic=True
+     pbar=tqdm(total=end,initial=step,unit="update",desc=f"{cfg['model']} R{side} {'probe' if trial else 'train'}",mininterval=a.tqdm_refresh)
+     try:
+-        while step<end:
+-            guard.admit(expected)
+-            warm=freeze_phase(model,(0 if step==0 else total) if trial else step,total)
+-            prob=max(0.,1-step/max(1,total*cfg["injection_end_ratio"]))
+-            tic=time.perf_counter()
+-            opt.zero_grad(set_to_none=True)
+-            ids=[];records=[];augs=[];texture={};loss_sum=0.
+-            triggers=area=pixels=active=0
+-            for _ in range(16//micro):
++        with training_kernels(Path(job.get("training_kernel_path",report/"training_kernels.json")),
++                              job.get("kernel_lineage",identity),saved_kernels) as selected_kernels, torch.jit.optimized_execution(False):
++            # Native scripted fine-window sampling must have the same autograd path in warm and cold workers.
++            while step<end:
++                guard.admit(expected)
++                warm=freeze_phase(model,(0 if step==0 else total) if trial else step,total)
++                # Choose from this update's phase, including on a resumed worker and during probing.
++                model.save_rru_activations = side == 1216 or not warm
++                prob=max(0.,1-step/max(1,total*cfg["injection_end_ratio"]))
++                tic=time.perf_counter()
++                opt.zero_grad(set_to_none=True)
++                ids=[];records=[];augs=[];texture={};loss_sum=0.
++                triggers=area=pixels=active=0
++                for _ in range(16//micro):
++                    guard.check()
++                    host=next(it)
++                    b={k:v.cuda(non_blocking=True) for k,v in host.items()}
++                    ids.extend(host["pair_id"].tolist());augs.extend(host["aug_key"].tolist())
++                    if not trial:
++                        for k,v in lt_counts(b,cfg,cal).items():texture[k]=texture.get(k,0)+v
++                        triggers+=int(host["aug_trigger"].sum());area+=int(host["aug_area"].sum())
++                        pixels+=int(host["aug_pixels"].sum());active+=int(host["aug_active_pixels"].sum())
++                    with torch.autocast("cuda",dtype=torch.bfloat16):
++                        loss,stats=model.training_loss(b,prob)
++                    if not torch.isfinite(loss):raise FloatingPointError(f"nonfinite loss on IDs {ids}")
++                    (loss*(micro/16)).backward()
++                    loss_sum+=float(loss.detach())*micro/16
++                    records.extend(stats)
++                    del b,host,loss
++                grad=torch.nn.utils.clip_grad_norm_(model.parameters(),cfg["gradient_clip_norm"],error_if_nonfinite=True)
++                def grad_present(module):
++                    return any(bool(p.grad.detach().isfinite().all() & (p.grad.detach().abs().amax()>0)) for p in module.parameters() if p.grad is not None)
++                check_grad=trial or step in (0,1,math.ceil(total*.15),job["start"])
++                back=grad_present(model.core.feature_backbone) if check_grad else None
++                if check_grad and back==warm:raise RuntimeError("unexpected Conv-Mamba gradient status")
+                 guard.check()
+-                host=next(it)
+-                b={k:v.cuda(non_blocking=True) for k,v in host.items()}
+-                ids.extend(host["pair_id"].tolist());augs.extend(host["aug_key"].tolist())
+-                if not trial:
+-                    for k,v in lt_counts(b,cfg,cal).items():texture[k]=texture.get(k,0)+v
+-                    triggers+=int(host["aug_trigger"].sum());area+=int(host["aug_area"].sum())
+-                    pixels+=int(host["aug_pixels"].sum());active+=int(host["aug_active_pixels"].sum())
+-                with torch.autocast("cuda",dtype=torch.bfloat16):
+-                    loss,stats=model.training_loss(b,prob)
+-                if not torch.isfinite(loss):raise FloatingPointError(f"nonfinite loss on IDs {ids}")
+-                (loss*(micro/16)).backward()
+-                loss_sum+=float(loss.detach())*micro/16
+-                records.extend(stats)
+-                del b,host,loss
+-            grad=torch.nn.utils.clip_grad_norm_(model.parameters(),cfg["gradient_clip_norm"],error_if_nonfinite=True)
+-            def grad_present(module):
+-                return any(bool(p.grad.detach().isfinite().all() & (p.grad.detach().abs().amax()>0)) for p in module.parameters() if p.grad is not None)
+-            check_grad=trial or step in (0,1,math.ceil(total*.15),job["start"])
+-            back=grad_present(model.core.feature_backbone) if check_grad else None
+-            if check_grad and back==warm:raise RuntimeError("unexpected Conv-Mamba gradient status")
+-            guard.check()
+-            opt.step();scheduler.step();torch.cuda.synchronize()
+-            elapsed=time.perf_counter()-tic
+-            step+=1;cursor+=16
+-            metrics=update_summary(records)
+-            mem=guard.snapshot()
+-            row=dict(step=step,cursor=cursor,model=cfg["model"],resolution=side,phase="head_only" if warm else "end_to_end",
+-                pair_ids=ids,visit_ids_sha=digest(ids),augmentation_sha=digest(augs),lr=[g["lr"] for g in opt.param_groups],
+-                loss=loss_sum,grad=float(grad),backbone_gradient=back,metrics=metrics,texture=dict(texture,triggered=triggers,visits=16,
+-                area=area,pixels=pixels,selected_pixels=active),seconds=elapsed,pairs_s=16/elapsed,micro=micro,
+-                memory=mem,optimizer_state=len(opt.state),injection=prob,rru_saved_activations=model.save_rru_activations,
+-                runtime_revision=job.get("runtime_revision"))
+-            if trial:phases.append(row)
+-            else:
+-                payload=dict(model=model.state_dict(),optimizer=opt.state_dict(),scheduler=scheduler.state_dict(),rng=rng_state(),
+-                             step=step,cursor=cursor,identity=identity,config=digest(cfg),total=total,side=side,amp="bfloat16",aug_cursor=cursor,
+-                             fine_cursor=cursor,sampler_cursor=cursor,phase=row["phase"],initial_sha=initial)
+-                commit(stage,payload,row)
+-                if step%a.log_every==0 or step in (job["start"]+1,end):
+-                    append(report/"train.log",dict(event="update",**{k:row[k] for k in ("model","resolution","phase","step","cursor","loss","lr","seconds","pairs_s","micro","memory")}))
+-            pbar.set_description(f"{cfg['model']} R{side} {row['phase']} {'probe' if trial else 'train'}")
+-            pbar.set_postfix_str(f"loss {loss_sum:.3f} route {metrics.get('route_loss',0):.3f} rank {metrics.get('rank_loss',0):.3f} "
+-                                f"lr {row['lr'][0]:.1e}/{row['lr'][1]:.1e} {mem['reserved_gib']:.1f}/{guard.cap:g}GiB {16/elapsed:.2f}p/s")
+-            pbar.update(1)
++                opt.step();scheduler.step();torch.cuda.synchronize()
++                elapsed=time.perf_counter()-tic
++                step+=1;cursor+=16
++                metrics=update_summary(records)
++                mem=guard.snapshot()
++                row=dict(step=step,cursor=cursor,model=cfg["model"],resolution=side,phase="head_only" if warm else "end_to_end",
++                    pair_ids=ids,visit_ids_sha=digest(ids),augmentation_sha=digest(augs),lr=[g["lr"] for g in opt.param_groups],
++                    loss=loss_sum,grad=float(grad),backbone_gradient=back,metrics=metrics,texture=dict(texture,triggered=triggers,visits=16,
++                    area=area,pixels=pixels,selected_pixels=active),seconds=elapsed,pairs_s=16/elapsed,micro=micro,
++                    memory=mem,optimizer_state=len(opt.state),injection=prob,rru_saved_activations=model.save_rru_activations,
++                    runtime_revision=job.get("runtime_revision"))
++                if trial:phases.append(row)
++                else:
++                    payload=dict(model=model.state_dict(),optimizer=opt.state_dict(),scheduler=scheduler.state_dict(),rng=rng_state(),
++                                 step=step,cursor=cursor,identity=identity,config=digest(cfg),total=total,side=side,amp="bfloat16",aug_cursor=cursor,
++                                 fine_cursor=cursor,sampler_cursor=cursor,phase=row["phase"],initial_sha=initial,
++                                 training_kernels=selected_kernels)
++                    commit(stage,payload,row)
++                    if step%a.log_every==0 or step in (job["start"]+1,end):
++                        append(report/"train.log",dict(event="update",**{k:row[k] for k in ("model","resolution","phase","step","cursor","loss","lr","seconds","pairs_s","micro","memory")}))
++                pbar.set_description(f"{cfg['model']} R{side} {row['phase']} {'probe' if trial else 'train'}")
++                pbar.set_postfix_str(f"loss {loss_sum:.3f} route {metrics.get('route_loss',0):.3f} rank {metrics.get('rank_loss',0):.3f} "
++                                    f"lr {row['lr'][0]:.1e}/{row['lr'][1]:.1e} {mem['reserved_gib']:.1f}/{guard.cap:g}GiB {16/elapsed:.2f}p/s")
++                pbar.update(1)
+     finally:
++        torch.backends.cudnn.deterministic=previous_cudnn
+         pbar.close()
+         if it is not None and hasattr(it,"_shutdown_workers"):it._shutdown_workers()
+     free_rng=rng_state()
+@@ -171,7 +183,7 @@
+         if len(phases)!=2 or not phases[1]["backbone_gradient"] or not phases[1]["optimizer_state"]:raise RuntimeError("invalid real probe")
+         return dict(phases=phases,pairs_s=32/sum(r["seconds"] for r in phases),validation_switch_matches=matches,memory=guard.snapshot())
+     last=read(stage/"last.json")
+-    eval_id=digest([identity,cfg["model"],side,last["sha256"],scope,job["eval_signature"]])
++    eval_id=group_eval_key(identity,cfg["model"],side,last["sha256"],scope,job["eval_signature"])
+     result=evaluate(ctx,a,model,cfg["model"],side,stage/"dev",eval_id,guard)
+     append(report/"train.log",dict(event="development",model=cfg["model"],side=side,step=step,metrics=result["result"]))
+     restore_rng(free_rng)

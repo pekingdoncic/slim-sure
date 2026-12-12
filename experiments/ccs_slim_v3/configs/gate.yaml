@@ -1,0 +1,16 @@
+version: 3
+primary: clean_tp_scene_equal_auc10_points
+md_max_drop_points: 0.5
+short_comparisons: [[adaptive, fixed8], [adaptive_texdrop, adaptive], [fixed8_texdrop, fixed8]]
+deployment_latency_vs_same_run_p1: 1.10
+peak_reserved_vs_same_run_p1: 0.40
+bootstrap: {replicates: 2000, seed: 166, unit: connected_shared_frames_within_scene, fallback: pairs_if_only_one_connected_group, conditional_scenes: ['1012', '1026', '1029']}
+solver: {primary_seed: 66, sensitivity_seeds: [0, 1, 2], threshold_px: 0.5, confidence: 0.99999, repeats: 1}
+random_router_seeds: [0, 1, 2]
+entropy_groups: [0, 0.5, 0.75, 0.9, 1]
+route: {low: 6, high: 12, fraction: 0.35, rounding: half_up, ties: ascending_source_index, temperature: native_scaled}
+train_modes: {smoke: [10, 10], short: [1000, 1000], medium: [5000, 3000], full: [10000, 6000]}
+texture: {pair_probability: 0.5, view_choices: [source, target, both], view_probabilities: [0.3333333333333333, 0.3333333333333333, 0.3333333333333333], regions: [1, 3], union_fraction: [0.15, 0.45], target_fraction: [0.18, 0.42], shrink: [0.60, 0.85], blur_kernels: [9, 15, 21], noise_sigma_gray255: [0.3, 1.2], noise_clip_sigma: 3, feather_fraction_of_radius: 0.18, audit_every_visits: 8}
+checkpoint_nomination: last_committed_update_at_fixed_budget
+short: {complete_dev: true, tp_gain_strictly_positive: true, interval_crosses_zero: uncertain_candidate, only_c_gain: manual_short_D}
+sealed: {requires_explicit_user_launch: true, complete_dev: true, fixed_identity: true, paired_tp_lower_strictly_positive: true, md_max_drop: 0.5, time_factor: 1.10, reserved_factor: 0.40, smoke_short: forbidden}
